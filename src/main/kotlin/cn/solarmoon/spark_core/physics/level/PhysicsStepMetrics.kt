@@ -20,6 +20,7 @@ data class PhysicsStepMetrics(
     val preCallbackNanos: Long = 0L,
     val postCallbackNanos: Long = 0L,
     val bodyCaptureNanos: Long = 0L,
+    /** Actual Bullet updates, including subdivisions; tickCount still counts 60 Hz base steps. */
     val substepCount: Int = 0,
     val bodyCount: Int = 0,
     val dynamicBodyCount: Int = 0,

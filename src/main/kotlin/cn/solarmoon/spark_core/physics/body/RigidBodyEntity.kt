@@ -1,6 +1,7 @@
 package cn.solarmoon.spark_core.physics.body
 
 import cn.solarmoon.spark_core.physics.physicsLevel
+import cn.solarmoon.spark_core.physics.PhysicsVehicle
 import cn.solarmoon.spark_core.physics.toBullet
 import cn.solarmoon.spark_core.util.getVec3
 import cn.solarmoon.spark_core.util.putVec3
@@ -37,6 +38,7 @@ abstract class RigidBodyEntity(type: EntityType<*>, level: Level) : CollisionObj
     var isKinematic: Boolean
         get() = level().isClientSide || (bodyReady && body.isKinematic)
         set(value) {
+            if (this !is PhysicsVehicle) return
             if (!bodyReady) {
                 pendingKinematic = value
                 return
@@ -59,7 +61,7 @@ abstract class RigidBodyEntity(type: EntityType<*>, level: Level) : CollisionObj
 
     override fun baseTick() {
         super.baseTick()
-        if (!bodyReady) return
+        if (this !is PhysicsVehicle || !bodyReady) return
         if (!level().isClientSide) {
             physicsLevel.latestFrame.bodies[body]?.let { frame ->
                 updatingFromPhysics = true

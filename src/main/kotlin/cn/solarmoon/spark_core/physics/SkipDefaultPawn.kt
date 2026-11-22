@@ -1,7 +1,7 @@
 package cn.solarmoon.spark_core.physics
 
 /**
- * Entities that own their own Bullet bodies must implement this so Spark Core
- * does not attach the default kinematic pawn AABB on join.
+ * Legacy source compatibility. Default pawn proxies are no longer created;
+ * entity physics now requires explicit [PhysicsVehicle] admission.
  */
 interface SkipDefaultPawn

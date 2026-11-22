@@ -1,6 +1,7 @@
 package cn.solarmoon.spark_core.physics.terrain
 
 import cn.solarmoon.spark_core.SparkCore
+import cn.solarmoon.spark_core.physics.PhysicsHost
 import cn.solarmoon.spark_core.network.SparkNetwork
 import cn.solarmoon.spark_core.network.TerrainUpdateMessage
 import cn.solarmoon.spark_core.physics.body.CollisionGroups
@@ -9,8 +10,10 @@ import cn.solarmoon.spark_core.physics.body.name
 import cn.solarmoon.spark_core.physics.body.owner
 import cn.solarmoon.spark_core.physics.level.PhysicsLevel
 import cn.solarmoon.spark_core.physics.level.PhysicsWorld
+import com.jme3.bullet.MultiBodySpace
+import com.jme3.bullet.PhysicsSpace
 import com.jme3.bullet.objects.PhysicsRigidBody
-import com.jme3.math.Vector3f
+import com.jme3.bullet.collision.PhysicsCollisionObject
 import net.minecraft.core.BlockPos
 import net.minecraft.core.SectionPos
 import net.minecraft.server.level.ServerLevel
@@ -49,6 +52,14 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
     private val networkDirtySections = ConcurrentHashMap.newKeySet<SectionPos>()
     private val terrainRevisionSequence = java.util.concurrent.atomic.AtomicLong()
     private val readyPlans = ConcurrentLinkedQueue<TerrainShapePlan>()
+    private val collisionCache = TerrainBoxCache()
+    private val collisionHost = object : PhysicsHost {
+        override val physicsLevel get() = this@PhysicsChunkManager.physicsLevel
+        override val allPhysicsBodies = ConcurrentHashMap<String, PhysicsCollisionObject>()
+    }
+    // Worker-owned plans. Inactive sections retain detached data, no native bodies.
+    private val installedPlans = LinkedHashMap<SectionPos, Pair<PhysicsChunkSection, TerrainShapePlan>>()
+    private val collisionRetirementQueued = java.util.concurrent.atomic.AtomicBoolean()
     private val desiredActive = AtomicReference<Set<SectionPos>>(emptySet())
     /**
      * Regions a consumer asked for explicitly, with the tick they last asked.
@@ -524,9 +535,11 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
         }
     }
 
-    fun physicsTick(world: PhysicsWorld) {
+    fun physicsTick(world: PhysicsWorld) = stepCollisionSpace(world)
+
+    internal fun stepCollisionSpace(world: PhysicsSpace) {
         physicsLevel.assertPhysicsThread()
-        var bodiesChanged = false
+        val pending = LinkedHashMap<SectionPos, TerrainShapePlan>()
         while (true) {
             val built = readyPlans.poll() ?: break
             val section = sections[built.sectionPos]
@@ -541,94 +554,72 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
                 clearInFlight(section)
                 continue
             }
-            if (replaceBody(world, section, built)) bodiesChanged = true
+            pending[built.sectionPos] = built
         }
+        reconcileCollision(world, pending)
+    }
 
-        val desired = desiredActive.get()
-        sections.values.forEach { section ->
-            val shouldBeActive = section.sectionPos in desired
-            val changed = synchronized(revisionLock) {
-                if (shouldBeActive == section.active) false
-                else {
-                    section.bodies.forEach { setActive(world, it, shouldBeActive) }
-                    section.active = shouldBeActive
-                    true
+    private fun reconcileCollision(world: PhysicsSpace, pending: Map<SectionPos, TerrainShapePlan> = emptyMap()) =
+        synchronized(revisionLock) {
+            val next = LinkedHashMap(installedPlans.filter { (pos, entry) ->
+                sections[pos] === entry.first && entry.first.appliedRevision == entry.second.revision &&
+                    entry.first.appliedSnapshot != null
+            })
+            val accepted = ArrayList<Pair<PhysicsChunkSection, TerrainShapePlan>>()
+            for ((pos, plan) in pending) {
+                val section = sections[pos] ?: continue
+                if (section.revision.get() != plan.revision || pos in dirtySections) {
+                    clearInFlight(section)
+                    continue
+                }
+                if (section.snapshotAt(plan.revision) == null) {
+                    clearInFlight(section)
+                    markDirty(setOf(pos))
+                    continue
+                }
+                next[pos] = section to plan
+                accepted += section to plan
+            }
+            val desired = desiredActive.get()
+            val activePlans = next.filterKeys { it in desired }.values.map { it.second }
+            val sourceRevisions = activePlans.associate { it.sectionPos to it.revision }
+            if (sourceRevisions != collisionCache.sources) {
+                try {
+                    collisionCache.replace(
+                        activePlans,
+                        configure = { body ->
+                            body.name = "terrain_${body.nativeId()}"
+                            body.owner = collisionHost
+                            body.collisionGroup = CollisionGroups.TERRAIN
+                            body.setCollideWithGroups(CollisionGroups.NONE)
+                        },
+                        add = world::addCollisionObject,
+                        discard = { discardBody(world, it) },
+                        doublePrecision = world is MultiBodySpace,
+                    )
+                } catch (error: Throwable) {
+                    accepted.forEach { (section, _) -> clearInFlight(section) }
+                    markDirty(accepted.map { it.first.sectionPos }.toSet())
+                    throw error
+                }
+                peakBoxBodies = maxOf(peakBoxBodies, collisionCache.size)
+                peakActiveBoxBodies = maxOf(peakActiveBoxBodies, collisionCache.size)
+            }
+            installedPlans.clear()
+            installedPlans.putAll(next)
+            for ((section, plan) in accepted) {
+                check(section.installedSnapshot(plan.revision) != null)
+                section.appliedRevision = plan.revision
+                dirtySections.remove(section.sectionPos)
+                clearInFlight(section)
+                if (remainingRebuildTraces > 0 && traceAllows(section.sectionPos)) {
+                    remainingRebuildTraces--
+                    SparkCore.LOGGER.info("[terrain-rebuild] apply {} boxes={} revision={}",
+                        section.sectionPos, plan.boxes.size, plan.revision)
                 }
             }
-            if (changed) bodiesChanged = true
+            sections.values.forEach { it.active = it.sectionPos in desired }
         }
-        // Sample only when the native cache changes, not every physics substep.
-        // Peaks remain useful after test vehicles release their chunks.
-        if (bodiesChanged) {
-            peakBoxBodies = maxOf(peakBoxBodies, sections.values.sumOf { it.bodies.size })
-            peakActiveBoxBodies = maxOf(peakActiveBoxBodies,
-                sections.values.filter { it.active }.sumOf { it.bodies.size })
-        }
-    }
-
-    private fun replaceBody(world: PhysicsWorld, section: PhysicsChunkSection, plan: TerrainShapePlan): Boolean {
-        if (section.snapshotAt(plan.revision) == null) {
-            clearInFlight(section)
-            markDirty(setOf(section.sectionPos))
-            return false
-        }
-        val origin = section.sectionPos
-        val bodies = TerrainBoxBodies.create(plan.boxes, Vector3f(
-            origin.minBlockX() + 8f, origin.minBlockY() + 8f, origin.minBlockZ() + 8f
-        )).onEachIndexed { index, body ->
-            body.apply {
-                name = "section_${origin.asLong()}_box_$index"
-                owner = section
-                collisionGroup = CollisionGroups.TERRAIN
-                setCollideWithGroups(CollisionGroups.NONE)
-            }
-        }
-        // Keep the old solver geometry until the new bodies are in the world and
-        // the complete applied snapshot can be committed under the same revision
-        // boundary external local-mesh consumers use.
-        val applied = synchronized(revisionLock) {
-            if (sections[section.sectionPos] !== section || section.revision.get() != plan.revision ||
-                section.sectionPos in dirtySections || section.snapshotAt(plan.revision) == null) {
-                bodies.forEach { discardBody(world, it) }
-                clearInFlight(section)
-                return@synchronized false
-            }
-            val shouldBeActive = section.sectionPos in desiredActive.get()
-            try {
-                bodies.forEach { setActive(world, it, shouldBeActive) }
-            } catch (error: Throwable) {
-                bodies.forEach { discardBody(world, it) }
-                clearInFlight(section)
-                throw error
-            }
-            val oldBodies = section.bodies
-            section.bodies = bodies
-            section.appliedRevision = plan.revision
-            check(section.installedSnapshot(plan.revision) != null) {
-                "Missing applied terrain snapshot for ${section.sectionPos} revision ${plan.revision}"
-            }
-            section.active = shouldBeActive
-            oldBodies.forEach { discardBody(world, it) }
-            dirtySections.remove(section.sectionPos)
-            clearInFlight(section)
-            true
-        }
-        if (!applied) return false
-        if (remainingRebuildTraces > 0 && traceAllows(origin)) {
-            remainingRebuildTraces--
-            SparkCore.LOGGER.info(
-                "[terrain-rebuild] apply {} boxes={} revision={}",
-                origin, bodies.size, plan.revision
-            )
-        }
-        return true
-    }
-
-    private fun setActive(world: PhysicsWorld, body: PhysicsRigidBody?, active: Boolean) {
-        if (body == null) return
-        if (active && !body.isInWorld) world.addCollisionObject(body)
-        if (!active && body.isInWorld) world.removeCollisionObject(body)
-    }
 
     private fun flushNetworkUpdates() {
         if (physicsLevel.mcLevel.isClientSide || networkDirtySections.isEmpty()) return
@@ -638,17 +629,19 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
         SparkNetwork.CHANNEL.send(PacketDistributor.DIMENSION.with { level.dimension() }, TerrainUpdateMessage(update))
     }
 
-    fun rebind(world: PhysicsWorld) {
+    fun rebind(world: PhysicsWorld) = rebindCollisionSpace(world)
+
+    internal fun rebindCollisionSpace(world: PhysicsSpace) {
         physicsLevel.assertPhysicsThread()
-        sections.values.forEach { section ->
-            section.bodies.forEach { body ->
-                if (section.active && !body.isInWorld) world.addCollisionObject(body)
-            }
-        }
+        collisionCache.bodies.forEach { if (!it.isInWorld) world.addCollisionObject(it) }
     }
 
-    fun destroy(world: PhysicsWorld?) {
+    fun destroy(world: PhysicsWorld?) = destroyCollisionSpace(world)
+
+    internal fun destroyCollisionSpace(world: PhysicsSpace?) {
         SparkCore.LOGGER.info("Terrain cache {}: {}", physicsLevel.name, getStats())
+        collisionCache.clear { discardBody(world, it) }
+        installedPlans.clear()
         sections.values.forEach { section ->
             synchronized(revisionLock) {
                 advanceRevision(section)
@@ -656,7 +649,7 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
                 section.forgetSnapshots()
             }
             section.buildFuture?.cancel(false)
-            discardInstalled(section, world)
+            discardInstalled(section)
         }
         sections.clear()
         chunks.clear()
@@ -668,18 +661,23 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
     private fun retireLater(section: PhysicsChunkSection) {
         synchronized(revisionLock) {
             advanceRevision(section)
+            section.active = false
             section.appliedRevision = -1
             section.forgetSnapshots()
         }
         clearInFlight(section)
         section.buildFuture?.cancel(false)
-        physicsLevel.submitImmediateTask { discardInstalled(section, physicsLevel.worldOrNull()) }
+        // Many sections can leave together. Queue one union rebuild, never one
+        // native remove/recreate cycle for every section in the same eviction.
+        if (collisionRetirementQueued.compareAndSet(false, true)) physicsLevel.submitImmediateTask {
+            collisionRetirementQueued.set(false)
+            physicsLevel.spaceOrNull()?.let { reconcileCollision(it) }
+        }
     }
 
     /** Physics-thread cleanup shared by eviction, chunk unload and level destroy. */
-    private fun discardInstalled(section: PhysicsChunkSection, world: PhysicsWorld?) {
-        section.bodies.forEach { discardBody(world, it) }
-        section.bodies = emptyList()
+    private fun discardInstalled(section: PhysicsChunkSection) {
+        if (installedPlans[section.sectionPos]?.first === section) installedPlans.remove(section.sectionPos)
         synchronized(revisionLock) {
             section.active = false
             section.appliedRevision = -1
@@ -698,7 +696,7 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
         return next
     }
 
-    private fun discardBody(world: PhysicsWorld?, body: PhysicsRigidBody?) {
+    private fun discardBody(world: PhysicsSpace?, body: PhysicsRigidBody?) {
         if (body == null) return
         if (world != null && body.isInWorld) world.removeCollisionObject(body)
         body.owner = null
@@ -715,8 +713,7 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
         val requests = cacheRequests.get()
         val hitRate = if (requests == 0L) 0.0 else cacheHits.get().toDouble() * 100.0 / requests
         return "chunks=${chunks.size}, sections=${sections.size}, active=${sections.values.count { it.active }}, " +
-            "boxBodies=${sections.values.sumOf { it.bodies.size }}, " +
-            "activeBoxBodies=${sections.values.filter { it.active }.sumOf { it.bodies.size }}, " +
+            "boxBodies=${collisionCache.size}, activeBoxBodies=${collisionCache.size}, " +
             "peakBoxBodies=$peakBoxBodies, peakActiveBoxBodies=$peakActiveBoxBodies, " +
             "cacheHit=${"%.2f".format(java.util.Locale.ROOT, hitRate)}%, rebuilds=${rebuilds.get()}, " +
             "unchangedCollisions=${unchangedCollisions.get()}, " +

@@ -3,7 +3,6 @@ package cn.solarmoon.spark_core.physics.terrain
 import cn.solarmoon.spark_core.physics.PhysicsHost
 import cn.solarmoon.spark_core.physics.level.PhysicsLevel
 import com.jme3.bullet.collision.PhysicsCollisionObject
-import com.jme3.bullet.objects.PhysicsRigidBody
 import net.minecraft.core.SectionPos
 import net.minecraft.world.level.chunk.LevelChunk
 import java.util.concurrent.ConcurrentHashMap
@@ -18,7 +17,6 @@ class PhysicsChunkSection(
     override val allPhysicsBodies: MutableMap<String, PhysicsCollisionObject> = ConcurrentHashMap()
     internal val revision = AtomicLong(0)
     @Volatile internal var buildFuture: Future<*>? = null
-    @Volatile internal var bodies: List<PhysicsRigidBody> = emptyList()
     @Volatile internal var active = false
     @Volatile internal var appliedRevision: Long = -1
     @Volatile internal var lastSnapshot: SectionSnapshot? = null
@@ -62,7 +60,7 @@ class PhysicsChunkSection(
     }
 
     fun isActive(): Boolean = active
-    fun isBuilt(): Boolean = bodies.isNotEmpty()
+    fun isBuilt(): Boolean = appliedSnapshot != null
 
     private companion object {
         /** One revision can be built while the previous one is still applied. */

@@ -1,6 +1,7 @@
 package cn.solarmoon.spark_core.physics.body
 
 import cn.solarmoon.spark_core.physics.physicsLevel
+import cn.solarmoon.spark_core.physics.PhysicsVehicle
 import com.jme3.bullet.collision.PhysicsCollisionObject
 import com.jme3.bullet.objects.PhysicsRigidBody
 import com.jme3.bullet.objects.PhysicsGhostObject
@@ -14,6 +15,7 @@ fun Level.addPhysicsBody(body: PhysicsCollisionObject) = physicsLevel.addBody(bo
 fun Level.removePhysicsBody(body: PhysicsCollisionObject) = physicsLevel.removeBody(body)
 
 fun PhysicsRigidBody.attachToEntity(entity: Entity) {
+    require(entity is PhysicsVehicle) { "Only vehicle entities may have attached physics bodies" }
     attachedEntity = entity
 }
 

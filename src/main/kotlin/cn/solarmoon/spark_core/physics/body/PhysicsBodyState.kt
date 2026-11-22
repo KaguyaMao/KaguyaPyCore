@@ -1,5 +1,7 @@
 package cn.solarmoon.spark_core.physics.body
 
+import cn.solarmoon.spark_core.physics.articulation.MultiBodyQueries
+import cn.solarmoon.spark_core.physics.toMinecraft
 import cn.solarmoon.spark_core.physics.toMinecraftAabb
 import com.jme3.bullet.collision.PhysicsCollisionObject
 import com.jme3.bullet.objects.PhysicsRigidBody
@@ -64,18 +66,43 @@ data class BodyFrame(
     )
 }
 
-internal fun PhysicsCollisionObject.captureFrame(bodyId: Long = this.bodyId): BodyFrame {
-    val location = getPhysicsLocation(null)
+internal fun PhysicsCollisionObject.captureFrame(
+    doublePrecision: Boolean,
+    linkMotion: MultiBodyQueries.LinkMotion?,
+): BodyFrame {
+    val position = if (doublePrecision) {
+        getPhysicsLocationDp(null).let { Vec3(it.x, it.y, it.z) }
+    } else {
+        getPhysicsLocation(null).toMinecraft()
+    }
     val rotation = getPhysicsRotation(null)
     val rigid = this as? PhysicsRigidBody
     // Libbulletjme asserts when velocity is read from a static body; terrain and
-    // pinned bodies are static, so only dynamic bodies report a velocity.
-    val dynamic = rigid != null && rigid.isDynamic
-    val linear = if (dynamic) rigid.getLinearVelocity(null) else null
-    val angular = if (dynamic) rigid.getAngularVelocity(null) else null
+    // pinned rigid bodies have no sampled motion.
+    val linear: Vec3
+    val angular: Vec3
+    when {
+        linkMotion != null -> {
+            linear = linkMotion.linear().let { Vec3(it.x(), it.y(), it.z()) }
+            angular = linkMotion.angular().let { Vec3(it.x(), it.y(), it.z()) }
+        }
+        rigid != null && rigid.isDynamic -> {
+            if (doublePrecision) {
+                linear = rigid.getLinearVelocityDp(null).let { Vec3(it.x, it.y, it.z) }
+                angular = rigid.getAngularVelocityDp(null).let { Vec3(it.x, it.y, it.z) }
+            } else {
+                linear = rigid.getLinearVelocity(null).toMinecraft()
+                angular = rigid.getAngularVelocity(null).toMinecraft()
+            }
+        }
+        else -> {
+            linear = Vec3.ZERO
+            angular = Vec3.ZERO
+        }
+    }
     return BodyFrame(
         bodyId = bodyId,
-        position = Vec3(location.x.toDouble(), location.y.toDouble(), location.z.toDouble()),
+        position = position,
         rotationX = rotation.x,
         rotationY = rotation.y,
         rotationZ = rotation.z,
@@ -85,7 +112,7 @@ internal fun PhysicsCollisionObject.captureFrame(bodyId: Long = this.bodyId): Bo
         colliding = isColliding,
         contactResponse = isContactResponse,
         activationState = activationState,
-        linearVelocity = linear?.let { Vec3(it.x.toDouble(), it.y.toDouble(), it.z.toDouble()) } ?: Vec3.ZERO,
-        angularVelocity = angular?.let { Vec3(it.x.toDouble(), it.y.toDouble(), it.z.toDouble()) } ?: Vec3.ZERO
+        linearVelocity = linear,
+        angularVelocity = angular,
     )
 }

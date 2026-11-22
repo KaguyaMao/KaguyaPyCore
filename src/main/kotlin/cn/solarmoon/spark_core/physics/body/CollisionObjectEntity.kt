@@ -1,6 +1,7 @@
 package cn.solarmoon.spark_core.physics.body
 
 import cn.solarmoon.spark_core.physics.SparkPhysics
+import cn.solarmoon.spark_core.physics.PhysicsVehicle
 import cn.solarmoon.spark_core.physics.physicsLevel
 import cn.solarmoon.spark_core.physics.toBullet
 import cn.solarmoon.spark_core.util.getQuaternion
@@ -100,7 +101,7 @@ abstract class CollisionObjectEntity(type: EntityType<*>, level: Level) : Entity
         rotationO = Quaternionf(rotation)
         scaleO = scale
         super.baseTick()
-        if (!bodyReady) return
+        if (this !is PhysicsVehicle || !bodyReady) return
         if (!level().isClientSide) {
             physicsLevel.latestFrame.bodies[body]?.let { frame ->
                 updatingFromPhysics = true
@@ -132,7 +133,7 @@ abstract class CollisionObjectEntity(type: EntityType<*>, level: Level) : Entity
     }
 
     fun onRawPosUpdated(x: Double, y: Double, z: Double) {
-        if (!bodyReady) return
+        if (this !is PhysicsVehicle || !bodyReady) return
         if (!updatingFromPhysics && isAddedToWorld) {
             submitBodyLocation(x, y, z)
         }
@@ -140,6 +141,7 @@ abstract class CollisionObjectEntity(type: EntityType<*>, level: Level) : Entity
 
     override fun onAddedToWorld() {
         super.onAddedToWorld()
+        if (this !is PhysicsVehicle) return
         val generation = ++bodyGeneration
         val host = SparkPhysics.host(this)
         val x = this.x
@@ -169,14 +171,14 @@ abstract class CollisionObjectEntity(type: EntityType<*>, level: Level) : Entity
 
     override fun onSyncedDataUpdated(key: EntityDataAccessor<*>) {
         super.onSyncedDataUpdated(key)
-        if (!bodyReady || updatingFromPhysics) return
+        if (this !is PhysicsVehicle || !bodyReady || updatingFromPhysics) return
         val applicator = physicsApplicators[key] ?: return
         physicsLevel.submitImmediateTask { applicator() }
     }
 
     override fun onRemovedFromWorld() {
         bodyGeneration++
-        if (bodyReady) level().removePhysicsBody(body)
+        if (this is PhysicsVehicle && bodyReady) level().removePhysicsBody(body)
         super.onRemovedFromWorld()
     }
 

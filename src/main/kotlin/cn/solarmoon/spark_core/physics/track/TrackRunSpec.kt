@@ -135,6 +135,8 @@ data class TrackRunJointSpec @JvmOverloads constructor(
     val halfAngleRad: Float = 0.70f,
     val frameRotationInPrevious: TrackRunRotation = TrackRunRotation.IDENTITY,
     val frameRotationInNext: TrackRunRotation = TrackRunRotation.IDENTITY,
+    /** Symmetric bounded axial compliance at the hinge, metres. */
+    val linearTravelM: Float = 0f,
 ) {
     internal fun validate(prefix: String, linkCount: Int): List<String> = buildList {
         if (previousIndex !in 0 until linkCount) add("$prefix.previousIndex out of range: $previousIndex")
@@ -150,6 +152,7 @@ data class TrackRunJointSpec @JvmOverloads constructor(
         if (!halfAngleRad.isFinite() || halfAngleRad <= 0f || halfAngleRad > Math.PI.toFloat()) {
             add("$prefix.halfAngleRad must be in (0, PI]: $halfAngleRad")
         }
+        if (!linearTravelM.isFinite() || linearTravelM < 0f) add("$prefix.linearTravelM must be finite and >= 0")
         addAll(frameRotationInPrevious.validate("$prefix.frameRotationInPrevious"))
         addAll(frameRotationInNext.validate("$prefix.frameRotationInNext"))
     }

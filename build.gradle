@@ -50,7 +50,26 @@ minecraft {
             property 'forge.enabledGameTestNamespaces', mod_id
             args '--nogui'
         }
-        gameTestServer { property 'forge.enabledGameTestNamespaces', mod_id }
+        gameTestServer {
+            if (providers.gradleProperty('articulationLevelGameTest').isPresent()) {
+                workingDirectory layout.buildDirectory.dir('articulation-gametest').get().asFile
+                property 'forge.enabledGameTestNamespaces', 'spark_core_articulation'
+                property 'spark.physics.articulation.level', 'true'
+                ['articulationBulletLibrary': 'spark.physics.bullet',
+                 'articulationApiLibrary': 'spark.physics.articulation.api'].each { input, key ->
+                    def override = providers.gradleProperty(input)
+                    if (override.isPresent()) {
+                        def library = file(override.get())
+                        def hash = java.security.MessageDigest.getInstance('SHA-256')
+                            .digest(library.bytes).encodeHex().toString()
+                        property "${key}.library", library.absolutePath
+                        property "${key}.sha256", hash
+                    }
+                }
+            } else {
+                property 'forge.enabledGameTestNamespaces', mod_id
+            }
+        }
         data {
             workingDirectory project.file('run-data')
             args '--mod', mod_id, '--all', '--output', file('src/generated/resources/'), '--existing', file('src/main/resources/')
@@ -63,10 +82,88 @@ mixin {
     config "${mod_id}.mixins.json"
 }
 
+tasks.named('compileJava', JavaCompile).configure { compileJava ->
+    // MixinGradle writes outside JavaCompile's standard output directories.
+    // Track the processor outputs and the renamed refmap used by the JAR.
+    outputs.files(providers.provider {
+        def mixin = compileJava.extensions.extraProperties
+        [
+            mixin.get('refMapFile'),
+            mixin.get('outTsrgFile'),
+            new File(compileJava.temporaryDir, mixin.get('refMap'))
+        ]
+    }).withPropertyName('mixinMappings')
+}
+
 sourceSets.main.resources {
     srcDir 'src/generated/resources'
     srcDir layout.buildDirectory.dir('generated/libbulletResources')
     srcDir layout.buildDirectory.dir('generated/gametestResources')
+    srcDir layout.buildDirectory.dir('generated/constraintRowsResources')
+    srcDir layout.buildDirectory.dir('generated/articulationNativeResources')
+}
+
+def articulationNativeRoot = providers.gradleProperty('articulationNativeRoot')
+tasks.register('stageArticulationNatives') {
+    def output = layout.buildDirectory.dir('generated/articulationNativeResources')
+    def nativePaths = [linux: '.so', windows: '.dll'].collectMany { platform, extension ->
+        ["${platform}/x86_64/libbulletjme${extension}",
+         "${platform}/x86_64/libarticulation_api${extension}"]
+    }
+    def sources = articulationNativeRoot.isPresent() ?
+        nativePaths.collectEntries { path -> [(path): new File(file(articulationNativeRoot.get()), path)] } : [:]
+    inputs.property('enabled', articulationNativeRoot.isPresent())
+    inputs.files(sources.values()).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.dir(output)
+    doLast {
+        sources.each { path, source ->
+            if (!source.isFile()) {
+                throw new GradleException("Missing articulation native: ${path}")
+            }
+        }
+        def directory = output.get().asFile
+        project.delete(directory)
+        sources.each { path, source ->
+            def target = new File(directory, "natives/articulation/${path}")
+            target.parentFile.mkdirs()
+            byte[] bytes = source.bytes
+            target.bytes = bytes
+            def hash = java.security.MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString()
+            new File(target.path + '.sha256').setText(hash + '\n', 'US-ASCII')
+        }
+    }
+}
+
+// Runtime rollout is explicit until the native platform has been built and
+// verified. Supplying no library leaves ordinary artifacts unchanged.
+tasks.register('stageConstraintRows') {
+    def adapter = providers.gradleProperty('constraintRowsLibrary')
+    def destination = layout.buildDirectory.dir('generated/constraintRowsResources')
+    inputs.property('enabled',adapter.isPresent())
+    if (adapter.isPresent()) inputs.file(adapter)
+    // When packaging the extension produced in this invocation, staging must
+    // follow its native build; task argument order does not establish that edge.
+    if (adapter.isPresent() && providers.gradleProperty('bulletSourceRoot').isPresent()
+            && file(adapter.get()).canonicalFile == layout.buildDirectory.file('endpoint-jni/libspark_constraint_rows.so').get().asFile.canonicalFile)
+        dependsOn 'buildEndpointProof'
+    outputs.dir(destination)
+    doLast {
+        def output = destination.get().asFile
+        if (!adapter.isPresent()) {
+            // Only this task-owned generated directory is cleared.
+            project.delete(output)
+            return
+        }
+        def source = file(adapter.get())
+        if (!source.isFile()) throw new GradleException('Built constraint-row library required')
+        def platform = source.name.endsWith('.dll') ? 'windows' : 'linux'
+        def name = platform == 'windows' ? 'spark_constraint_rows.dll' : 'libspark_constraint_rows.so'
+        def target = new File(output,"natives/${platform}/x86_64/${name}")
+        target.parentFile.mkdirs()
+        java.nio.file.Files.copy(source.toPath(),target.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        def hash = java.security.MessageDigest.getInstance('SHA-256').digest(source.bytes).encodeHex().toString()
+        new File(target.toString()+'.sha256').text = hash+'\n'
+    }
 }
 
 configurations {
@@ -125,7 +222,9 @@ tasks.register('extractLibbulletClasses', Sync) {
 // Generate it deterministically instead of committing an opaque binary NBT file.
 tasks.register('generateGameTestStructure') {
     def output = layout.buildDirectory.file('generated/gametestResources/data/spark_core/structures/empty.nbt')
-    outputs.file(output)
+    def articulationOutput = layout.buildDirectory.file(
+        'generated/gametestResources/data/spark_core_articulation/structures/empty.nbt')
+    outputs.files(output, articulationOutput)
     doLast {
         File target = output.get().asFile
         target.parentFile.mkdirs()
@@ -145,6 +244,10 @@ tasks.register('generateGameTestStructure') {
             data.writeByte(0)
             data.close()
         }
+        File articulationTemplate = articulationOutput.get().asFile
+        articulationTemplate.parentFile.mkdirs()
+        java.nio.file.Files.copy(target.toPath(), articulationTemplate.toPath(),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
     }
 }
 
@@ -156,7 +259,8 @@ tasks.named('classes').configure {
 }
 
 tasks.named('processResources', ProcessResources).configure {
-    dependsOn tasks.named('extractLibbulletNatives'), tasks.named('generateGameTestStructure')
+    dependsOn tasks.named('extractLibbulletNatives'), tasks.named('generateGameTestStructure'),
+        tasks.named('stageConstraintRows'), tasks.named('stageArticulationNatives')
     def props = [minecraft_version: minecraft_version, minecraft_version_range: minecraft_version_range,
                  forge_version: forge_version, forge_version_range: forge_version_range,
                  loader_version_range: loader_version_range, mod_id: mod_id, mod_name: mod_name,
@@ -167,12 +271,16 @@ tasks.named('processResources', ProcessResources).configure {
 }
 
 tasks.named('sourcesJar', Jar).configure {
-    dependsOn tasks.named('extractLibbulletNatives'), tasks.named('generateGameTestStructure')
+    dependsOn tasks.named('extractLibbulletNatives'), tasks.named('generateGameTestStructure'),
+        tasks.named('stageConstraintRows'), tasks.named('stageArticulationNatives')
     exclude 'natives/**'
     exclude 'data/spark_core/structures/empty.nbt'
 }
 
 tasks.named('jar', Jar).configure {
+    if (articulationNativeRoot.isPresent()) {
+        archiveClassifier.set('articulation')
+    }
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     dependsOn tasks.named('extractLibbulletClasses')
     from('LICENSE.txt') { into 'META-INF'; rename { 'LICENSE_spark_core.txt' } }
@@ -192,7 +300,92 @@ tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
     compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
 }
 
-test { useJUnitPlatform() }
+test {
+    useJUnitPlatform()
+    ['bullet.library':'bulletLibrary','bullet.sha256':'bulletSha256','rows.library':'runtimeRowsLibrary'].each { key,property ->
+        def value=providers.gradleProperty(property)
+        if(value.isPresent()) {
+            systemProperty "spark.physics.${key}",value.get()
+            inputs.property(property,value.get())
+            if(key.endsWith('.library')) inputs.file(value)
+        }
+    }
+}
+
+// The JNI precision tests load explicit experimental libraries in a separate JVM.
+sourceSets {
+    nativeExtensionTest {
+        compileClasspath += sourceSets.main.output + configurations.testRuntimeClasspath
+        runtimeClasspath += output + compileClasspath
+    }
+    articulationPrecisionTest {
+        compileClasspath += sourceSets.main.output
+        compileClasspath += configurations.testRuntimeClasspath
+        runtimeClasspath += output + compileClasspath
+    }
+}
+configurations.nativeExtensionTestImplementation.extendsFrom(configurations.testImplementation)
+configurations.nativeExtensionTestRuntimeOnly.extendsFrom(configurations.testRuntimeOnly)
+configurations.articulationPrecisionTestImplementation.extendsFrom(configurations.testImplementation)
+configurations.articulationPrecisionTestRuntimeOnly.extendsFrom(configurations.testRuntimeOnly)
+
+// An ordinary test worker keeps the Bullet precision selected at startup.
+tasks.register('articulationPrecisionTest', Test) {
+    testClassesDirs = sourceSets.articulationPrecisionTest.output.classesDirs
+    classpath = sourceSets.articulationPrecisionTest.runtimeClasspath
+    useJUnitPlatform { excludeTags 'historical-240hz' }
+    def library = providers.gradleProperty('articulationBulletLibrary')
+    inputs.property('articulationBulletLibrary', library.orElse('missing'))
+    if (library.isPresent()) inputs.file(library)
+    def rowLibrary = providers.gradleProperty('articulationRowsLibrary')
+    def stateLibrary = providers.gradleProperty('articulationStateLibrary')
+    def apiLibrary = providers.gradleProperty('articulationApiLibrary')
+    inputs.property('articulationRowsLibrary', rowLibrary.orElse('missing'))
+    inputs.property('articulationStateLibrary', stateLibrary.orElse('missing'))
+    if (rowLibrary.isPresent()) inputs.file(rowLibrary)
+    if (stateLibrary.isPresent()) inputs.file(stateLibrary)
+    if (apiLibrary.isPresent()) inputs.file(apiLibrary)
+    doFirst {
+        if (!library.isPresent() || !file(library.get()).isFile()
+                || !rowLibrary.isPresent() || !file(rowLibrary.get()).isFile()
+                || !stateLibrary.isPresent() || !file(stateLibrary.get()).isFile())
+            throw new GradleException('Build articulation JNI/rows/state and set -ParticulationBulletLibrary, -ParticulationRowsLibrary, -ParticulationStateLibrary')
+        systemProperty 'spark.physics.articulation.library', file(library.get()).absolutePath
+        systemProperty 'spark.physics.articulation.rows', file(rowLibrary.get()).absolutePath
+        systemProperty 'spark.physics.articulation.state', file(stateLibrary.get()).absolutePath
+        if (apiLibrary.isPresent()) {
+            def apiFile = file(apiLibrary.get())
+            systemProperty 'spark.physics.articulation.api.library', apiFile.absolutePath
+            systemProperty 'spark.physics.articulation.api.sha256', java.security.MessageDigest
+                    .getInstance('SHA-256').digest(apiFile.bytes).encodeHex().toString()
+        }
+    }
+    testLogging { events 'passed', 'failed'; showStandardStreams = true }
+}
+
+tasks.register('configureEndpointProof', Exec) {
+    def bulletRoot = providers.gradleProperty('bulletSourceRoot')
+    doFirst {
+        if (!bulletRoot.isPresent()) throw new GradleException('Set -PbulletSourceRoot to the pinned Libbulletjme native/bullet3 directory')
+        commandLine 'cmake', '-S', 'src/test/native/moving-endpoint', '-B', 'build/endpoint-jni',
+                '-DBUILD_JNI_PROOF=ON', "-DBULLET_SOURCE=${bulletRoot.get()}", '-DCMAKE_BUILD_TYPE=Release'
+    }
+}
+tasks.register('buildEndpointProof', Exec) {
+    dependsOn tasks.named('configureEndpointProof')
+    commandLine 'cmake', '--build', 'build/endpoint-jni', '--parallel', '4'
+}
+tasks.register('nativeExtensionTest', Test) {
+    dependsOn tasks.named('buildEndpointProof')
+    inputs.file(layout.buildDirectory.file('endpoint-jni/libspark_endpoint_proof.so'))
+            .withPropertyName('endpointProofLibrary')
+            .withPathSensitivity(PathSensitivity.NONE)
+    testClassesDirs = sourceSets.nativeExtensionTest.output.classesDirs
+    classpath = sourceSets.nativeExtensionTest.runtimeClasspath
+    useJUnitPlatform()
+    systemProperty 'spark.physics.endpoint.library', layout.buildDirectory.file('endpoint-jni/libspark_endpoint_proof.so').get().asFile.absolutePath
+    testLogging { events 'passed', 'failed'; showStandardStreams = true }
+}
 
 publishing {
     publications {

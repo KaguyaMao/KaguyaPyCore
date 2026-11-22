@@ -77,7 +77,7 @@ class TerrainShapePlanTest {
             listOf(AABB(.25, 0.0, .125, .75, .5, .875)), false))
         val plan = TerrainShapePlan.build(source)
         assertEquals(2, plan.boxes.size)
-        assertEquals(TerrainShapePlan.ShapeBox(7.5f, -7.75f, -7.5f, .25f, .25f, .375f), plan.boxes.last())
+        assertTrue(TerrainShapePlan.ShapeBox(7.5f, -7.75f, -7.5f, .25f, .25f, .375f) in plan.boxes)
         assertEquals(source.sectionPos, plan.sectionPos)
         assertEquals(source.revision, plan.revision)
     }

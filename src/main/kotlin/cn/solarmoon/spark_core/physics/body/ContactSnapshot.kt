@@ -1,5 +1,8 @@
 package cn.solarmoon.spark_core.physics.body
 
+import cn.solarmoon.spark_core.physics.level.SubstepStamp
+import com.jme3.bullet.MultiBodySpace
+import com.jme3.bullet.PhysicsSpace
 import com.jme3.bullet.collision.ManifoldPoints
 import com.jme3.bullet.collision.PhysicsCollisionObject
 import com.jme3.bullet.objects.PhysicsRigidBody
@@ -12,9 +15,11 @@ import net.minecraft.world.phys.Vec3
  *
  * [selfId] and [otherId] are stable Spark body ids, so a consumer can associate
  * the sample after leaving the physics thread without retaining a native
- * pointer. [physicsFrame] is the substep counter the sample belongs to.
+ * pointer. [physicsFrame] is the 60 Hz base-step counter for compatibility;
+ * [substepStamp] uniquely identifies the native solve within that base step.
  * [impulse] is the total applied impulse (normal plus both friction
  * directions), in N*s, expressed as the reaction on [selfId].
+ * [normalImpulse] retains its legacy Float representation.
  */
 data class ContactSnapshot(
     val point: Vec3,
@@ -25,15 +30,29 @@ data class ContactSnapshot(
     val selfId: Long = 0L,
     val otherId: Long = 0L,
     val physicsFrame: Long = 0L,
+    val substepStamp: SubstepStamp? = null,
 )
 
 internal fun snapshotContact(
+    space: PhysicsSpace,
     id: Long,
     index: Int,
     self: PhysicsCollisionObject,
     other: PhysicsCollisionObject,
     physicsFrame: Long = 0L,
+    substepStamp: SubstepStamp? = null,
 ): ContactSnapshot {
+    if (space is MultiBodySpace) {
+        val values = readDoubleManifoldPoint(id, index == 0)
+        val point = Vec3(values[0], values[1], values[2])
+        val normal = Vec3(values[3], values[4], values[5])
+        val impulse = Vec3(values[6], values[7], values[8])
+        val relative = rigidPointVelocityDp(other, point).subtract(rigidPointVelocityDp(self, point))
+        return ContactSnapshot(
+            point, normal, impulse, relative.dot(normal).coerceAtLeast(0.0), values[9].toFloat(),
+            self.bodyId, other.bodyId, physicsFrame, substepStamp,
+        )
+    }
     val p = Vector3f()
     if (index == 0) ManifoldPoints.getPositionWorldOnA(id, p) else ManifoldPoints.getPositionWorldOnB(id, p)
     // Bullet's normal points from B to A; this is the reaction on self.
@@ -66,5 +85,18 @@ internal fun snapshotContact(
         selfId = self.bodyId,
         otherId = other.bodyId,
         physicsFrame = physicsFrame,
+        substepStamp = substepStamp,
     )
 }
+
+private fun rigidPointVelocityDp(body: PhysicsCollisionObject, point: Vec3): Vec3 {
+    if (body !is PhysicsRigidBody || !body.isDynamic) return Vec3.ZERO
+    val origin = body.getPhysicsLocationDp(null)
+    val linear = body.getLinearVelocityDp(null)
+    val angular = body.getAngularVelocityDp(null)
+    val offset = point.subtract(origin.x, origin.y, origin.z)
+    return Vec3(linear.x, linear.y, linear.z).add(Vec3(angular.x, angular.y, angular.z).cross(offset))
+}
+
+/** Borrowed callback point. The opt-in Level has already loaded the double query library. */
+private external fun readDoubleManifoldPoint(id: Long, first: Boolean): DoubleArray

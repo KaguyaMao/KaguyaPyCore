@@ -1,16 +1,19 @@
 package cn.solarmoon.spark_core.physics.terrain
 
+import net.minecraft.core.SectionPos
+
 /**
  * Immutable plain-data collision plan for one section.
  *
- * [boxes] are already merged rectangular prisms for full cubes plus the
- * authored voxel boxes of partial shapes. There are no vehicle-only wedges:
+ * [boxes] are exact merged rectangular prisms, including partial shapes.
+ * There are no vehicle-only wedges:
  * terrain collision is exactly the Minecraft block collision geometry.
  */
 data class TerrainShapePlan(
-    val sectionPos: net.minecraft.core.SectionPos,
+    val sectionPos: SectionPos,
     val revision: Long,
     val boxes: List<ShapeBox>,
+    val exactBoxes: List<ExactTerrainBox> = boxes.map { it.exactBox() },
 ) {
     data class ShapeBox(
         val centerX: Float,
@@ -19,58 +22,76 @@ data class TerrainShapePlan(
         val halfX: Float,
         val halfY: Float,
         val halfZ: Float
-    )
+    ) {
+        fun exactBox() = ExactTerrainBox(
+            centerX.toDouble() - halfX, centerY.toDouble() - halfY, centerZ.toDouble() - halfZ,
+            centerX.toDouble() + halfX, centerY.toDouble() + halfY, centerZ.toDouble() + halfZ,
+        )
+    }
 
     companion object {
+        private const val SIZE = SectionPos.SECTION_SIZE
+
+        // X is contiguous so consuming a prism clears one range per row.
+        private fun cellIndex(x: Int, y: Int, z: Int): Int = (y * SIZE + z) * SIZE + x
+
         fun build(snapshot: SectionSnapshot): TerrainShapePlan {
             val output = ArrayList<ShapeBox>()
-            val full = snapshot.blocks.filter { it.fullCube }.associateBy { Triple(it.x, it.y, it.z) }
-            val consumed = HashSet<Triple<Int, Int, Int>>()
-            for (y in 0 until 16) for (z in 0 until 16) {
-                var x = 0
-                while (x < 16) {
-                    val key = Triple(x, y, z)
-                    if (key !in full || key in consumed) { x++; continue }
-                    var end = x + 1
-                    fun available(px: Int, py: Int, pz: Int): Boolean {
-                        val cell = Triple(px, py, pz)
-                        return cell in full && cell !in consumed
-                    }
-                    while (end < 16 && available(end, y, z)) end++
-                    // Merge complete rectangular prisms, not just X rows.
-                    // Internal row seams give convex sweeps rounded edge normals
-                    // even on a perfectly level floor. Never bridge a missing voxel.
-                    var endZ = z + 1
-                    while (endZ < 16 && (x until end).all { available(it, y, endZ) }) endZ++
-                    var endY = y + 1
-                    while (endY < 16 && (z until endZ).all { pz ->
-                        (x until end).all { px -> available(px, endY, pz) }
-                    }) endY++
-                    for (py in y until endY) for (pz in z until endZ) for (px in x until end)
-                        consumed.add(Triple(px, py, pz))
-                    val width = end - x
-                    val height = endY - y
-                    val depth = endZ - z
-                    output.add(ShapeBox(x + width / 2f - 8f, y + height / 2f - 8f, z + depth / 2f - 8f,
-                        width / 2f, height / 2f, depth / 2f))
-                    x = end
+            val remaining = BooleanArray(SIZE * SIZE * SIZE)
+            for (block in snapshot.blocks) {
+                if (block.fullCube && block.x in 0 until SIZE && block.y in 0 until SIZE && block.z in 0 until SIZE) {
+                    remaining[cellIndex(block.x, block.y, block.z)] = true
                 }
             }
+            fun available(x: Int, y: Int, z: Int): Boolean = remaining[cellIndex(x, y, z)]
+
+            for (y in 0 until SIZE) {
+                for (z in 0 until SIZE) {
+                    var x = 0
+                    while (x < SIZE) {
+                        if (!available(x, y, z)) {
+                            x++
+                            continue
+                        }
+                        // Extend through full cells in X, Z, Y order. This preserves holes
+                        // and removes the convex sweep seams between rows of a flat floor.
+                        var endX = x + 1
+                        while (endX < SIZE && available(endX, y, z)) endX++
+                        var endZ = z + 1
+                        while (endZ < SIZE && (x until endX).all { available(it, y, endZ) }) endZ++
+                        var endY = y + 1
+                        while (endY < SIZE && (z until endZ).all { pz ->
+                            (x until endX).all { px -> available(px, endY, pz) }
+                        }) endY++
+                        for (py in y until endY) {
+                            for (pz in z until endZ) {
+                                remaining.fill(false, cellIndex(x, py, pz), cellIndex(endX, py, pz))
+                            }
+                        }
+                        val width = endX - x
+                        val height = endY - y
+                        val depth = endZ - z
+                        output.add(ShapeBox(
+                            x + width / 2f - 8f, y + height / 2f - 8f, z + depth / 2f - 8f,
+                            width / 2f, height / 2f, depth / 2f,
+                        ))
+                        x = endX
+                    }
+                }
+            }
+            val exact = output.mapTo(ArrayList()) { it.exactBox() }
             snapshot.blocks.filterNot { it.fullCube }.forEach { block ->
                 block.boxes.forEach { box ->
-                    output.add(
-                        ShapeBox(
-                            (block.x + (box.minX + box.maxX) / 2.0 - 8.0).toFloat(),
-                            (block.y + (box.minY + box.maxY) / 2.0 - 8.0).toFloat(),
-                            (block.z + (box.minZ + box.maxZ) / 2.0 - 8.0).toFloat(),
-                            ((box.maxX - box.minX) / 2.0).toFloat(),
-                            ((box.maxY - box.minY) / 2.0).toFloat(),
-                            ((box.maxZ - box.minZ) / 2.0).toFloat()
+                    if (box.minX < box.maxX && box.minY < box.maxY && box.minZ < box.maxZ)
+                        exact += ExactTerrainBox(
+                            block.x + box.minX - 8.0, block.y + box.minY - 8.0, block.z + box.minZ - 8.0,
+                            block.x + box.maxX - 8.0, block.y + box.maxY - 8.0, block.z + box.maxZ - 8.0,
                         )
-                    )
                 }
             }
-            return TerrainShapePlan(snapshot.sectionPos, snapshot.revision, java.util.List.copyOf(output))
+            val merged = if (snapshot.blocks.all { it.fullCube }) exact else TerrainBoxUnion.merge(exact)
+            return TerrainShapePlan(snapshot.sectionPos, snapshot.revision,
+                java.util.List.copyOf(merged.map { it.shapeBox() }), java.util.List.copyOf(merged))
         }
     }
 }

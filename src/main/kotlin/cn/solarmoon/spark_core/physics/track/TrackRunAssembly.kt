@@ -113,7 +113,11 @@ object TrackRunAssembly {
         onCreated(dof)
         PhysicsJoints.lock(dof, PhysicsJoints.LIN_X)
         PhysicsJoints.lock(dof, PhysicsJoints.LIN_Y)
-        PhysicsJoints.lock(dof, PhysicsJoints.LIN_Z)
+        if (joint.linearTravelM > 0f) {
+            PhysicsJoints.limit(dof, PhysicsJoints.LIN_Z, -joint.linearTravelM, joint.linearTravelM)
+        } else {
+            PhysicsJoints.lock(dof, PhysicsJoints.LIN_Z)
+        }
         for (axis in 0..2) {
             if (axis == joint.axis) {
                 PhysicsJoints.limit(dof, PhysicsJoints.ANG_X + axis, -joint.halfAngleRad, joint.halfAngleRad)

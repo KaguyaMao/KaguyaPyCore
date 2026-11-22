@@ -1,6 +1,7 @@
 package cn.solarmoon.spark_core.physics.body
 
 import cn.solarmoon.spark_core.physics.PhysicsHost
+import cn.solarmoon.spark_core.physics.PhysicsVehicle
 import cn.solarmoon.spark_core.util.Subscription
 import com.jme3.bullet.collision.PhysicsCollisionObject
 import net.minecraft.world.entity.Entity
@@ -57,6 +58,9 @@ var PhysicsCollisionObject.owner: PhysicsHost?
         triggerBodyEvent(event)
         val old = runtime.owner
         val accepted = event.newOwner
+        require(accepted !is Entity || accepted is PhysicsVehicle) {
+            "Only vehicle entities may own physics bodies"
+        }
         if (old === accepted) return
         old?.allPhysicsBodies?.remove(runtime.name, this)
         runtime.owner = accepted
@@ -90,5 +94,8 @@ inline fun <reified T : PhysicsBodyEvent> PhysicsCollisionObject.onBodyEvent(noi
 internal fun PhysicsCollisionObject.triggerBodyEvent(event: PhysicsBodyEvent) {
     BodyRuntime.of(this).listeners[event::class]?.forEach { it(event) }
 }
+
+internal inline fun <reified T : PhysicsBodyEvent> PhysicsCollisionObject.hasBodyEventListeners(): Boolean =
+    BodyRuntime.of(this).listeners[T::class]?.isNotEmpty() == true
 
 internal fun PhysicsCollisionObject.clearSparkRuntime() = BodyRuntime.remove(this)

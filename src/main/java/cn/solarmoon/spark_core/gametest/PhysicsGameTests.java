@@ -12,7 +12,6 @@ import com.jme3.bullet.collision.shapes.BoxCollisionShape;
 import com.jme3.bullet.objects.PhysicsRigidBody;
 import com.jme3.math.Vector3f;
 import kotlin.Unit;
-import cn.solarmoon.spark_core.physics.PhysicsHost;
 import com.jme3.bullet.collision.PhysicsCollisionObject;
 import net.minecraft.core.BlockPos;
 import net.minecraft.gametest.framework.GameTest;
@@ -21,7 +20,6 @@ import net.minecraft.core.Direction;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.animal.Pig;
 import net.minecraft.world.phys.AABB;
-import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.gametest.GameTestHolder;
 import net.minecraftforge.gametest.PrefixGameTestTemplate;
 
@@ -109,48 +107,54 @@ public final class PhysicsGameTests {
     }
 
     @GameTest(template = "empty", timeoutTicks = 80)
-    public static void pawnBodyUsesSpawnPosition(GameTestHelper helper) {
+    public static void ordinaryEntityHasNoPhysicsProxyOrScheduling(GameTestHelper helper) {
         PhysicsLevel physics = SparkPhysics.get(helper.getLevel());
         BlockPos spawn = new BlockPos(2, 1, 2);
-        BlockPos absolute = helper.absolutePos(spawn);
         Pig pig = helper.spawn(EntityType.PIG, spawn);
+        long tick = physics.getTickCount();
 
         helper.startSequence()
                 .thenWaitUntil(() -> helper.assertTrue(
-                        SparkPhysics.host(pig).getAllPhysicsBodies().containsKey("body"),
-                        "Pawn body was not registered on the entity host"))
-                .thenWaitUntil(() -> {
-                    PhysicsCollisionObject body = SparkPhysics.host(pig).getAllPhysicsBodies().get("body");
-                    var frame = physics.getLatestFrame().getBodies().get(body);
-                    helper.assertTrue(frame != null, "Pawn body was not published in the physics snapshot");
-                    helper.assertTrue(frame.getPosition().distanceToSqr(absolute.getX() + .5, frame.getPosition().y, absolute.getZ() + .5) < 4.0,
-                            "Pawn body spawn location drifted too far: " + frame.getPosition());
-                    helper.assertTrue(frame.getPosition().distanceToSqr(Vec3.ZERO) > 1.0,
-                            "Pawn body remained at the Bullet origin: " + frame.getPosition());
+                        physics.getTickCount() >= tick + 12, "Physics worker did not advance"))
+                .thenExecute(() -> {
+                    helper.assertTrue(SparkPhysics.host(pig).getAllPhysicsBodies().isEmpty(),
+                            "Ordinary entity received a physics proxy");
+                    helper.assertTrue(!physics.isTracked(pig), "Ordinary entity entered per-substep scheduling");
                 })
+                .thenExecute(pig::discard)
                 .thenSucceed();
     }
 
     @GameTest(template = "empty", timeoutTicks = 80)
-    public static void pawnBodyRemovedWhenEntityLeaves(GameTestHelper helper) {
+    public static void ordinaryEntityCannotOptIntoTrackingOrBodyAttachment(GameTestHelper helper) {
         PhysicsLevel physics = SparkPhysics.get(helper.getLevel());
         Pig pig = helper.spawn(EntityType.PIG, new BlockPos(1, 1, 1));
-        AtomicReference<PhysicsCollisionObject> bodyRef = new AtomicReference<>();
+        physics.trackEntity(pig);
+        AtomicBoolean rejected = new AtomicBoolean();
+        AtomicBoolean ownerRejected = new AtomicBoolean();
+        physics.submitImmediateTask(() -> {
+            PhysicsRigidBody body = new PhysicsRigidBody(new BoxCollisionShape(.2f), 1f);
+            try {
+                cn.solarmoon.spark_core.physics.PhysicsBodies.attachToEntity(body, pig);
+            } catch (IllegalArgumentException expected) {
+                rejected.set(true);
+            }
+            try {
+                cn.solarmoon.spark_core.physics.PhysicsBodies.setOwner(body, SparkPhysics.host(pig));
+            } catch (IllegalArgumentException expected) {
+                ownerRejected.set(true);
+            }
+            return Unit.INSTANCE;
+        });
 
         helper.startSequence()
-                .thenWaitUntil(() -> {
-                    PhysicsHost host = SparkPhysics.host(pig);
-                    PhysicsCollisionObject body = host.getAllPhysicsBodies().get("body");
-                    helper.assertTrue(body != null, "Pawn body was not created before discard");
-                    bodyRef.set(body);
-                })
+                .thenWaitUntil(() -> helper.assertTrue(rejected.get(), "Non-vehicle body attachment was accepted"))
+                .thenWaitUntil(() -> helper.assertTrue(ownerRejected.get(), "Non-vehicle body ownership was accepted"))
+                .thenExecute(() -> helper.assertTrue(!physics.isTracked(pig), "Explicit tracking admitted an ordinary entity"))
                 .thenExecute(pig::discard)
                 .thenWaitUntil(() -> helper.assertTrue(
                         SparkPhysics.host(pig).getAllPhysicsBodies().isEmpty(),
                         "Entity host still holds physics bodies after leave"))
-                .thenWaitUntil(() -> helper.assertTrue(
-                        !physics.getLatestFrame().getBodies().containsKey(bodyRef.get()),
-                        "Removed pawn body remained in the published snapshot"))
                 .thenSucceed();
     }
 
