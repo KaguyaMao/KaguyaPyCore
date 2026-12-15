@@ -1,5 +1,9 @@
 #pragma once
 
+#ifdef ARTICULATION_LEGACY_D7
+#include "material_install_scope.h"
+#endif
+
 #include "btBulletDynamicsCommon.h"
 #include "BulletDynamics/Featherstone/btMultiBodyConstraintSolver.h"
 #include "coupled_contact_solver.h"
@@ -1178,6 +1182,9 @@ class FoldPairStep final : private btActionInterface {
         for (size_t i = 0; i < loads.size(); ++i) {
             MaterialImpulseHistory::reserve(loads[i].tree, contactImpulses[i].size());
         }
+#ifdef ARTICULATION_LEGACY_D7
+        const articulation::MaterialInstallScope installScope;
+#endif
         world.addAction(this);
         try {
             if (world.btMultiBodyDynamicsWorld::stepSimulation(dt, 0, dt) != 1 ||

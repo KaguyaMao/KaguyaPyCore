@@ -14,6 +14,10 @@
 // 3. Single-vehicle / single-island scenes bypass OpenMP regions completely (zero barrier
 //    overhead, zero single-vehicle regression).
 
+#ifdef ARTICULATION_LEGACY_D7
+#include "material_install_scope.h"
+#endif
+
 #include "BulletCollision/CollisionDispatch/btCollisionDispatcherMt.h"
 #include "BulletCollision/CollisionDispatch/btSimulationIslandManager.h"
 #include "BulletCollision/CollisionShapes/btCollisionShape.h"
@@ -717,6 +721,9 @@ private:
 
             const bool canParallelSolve =
 #if BT_USE_OPENMP && BT_THREADSAFE
+#ifdef ARTICULATION_LEGACY_D7
+                    !MaterialInstallScope::active() &&
+#endif
                     workers > 1 &&
                     islandCount >= 2 &&
                     m_debugDrawer == nullptr &&

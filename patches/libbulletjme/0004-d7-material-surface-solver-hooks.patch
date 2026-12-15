@@ -124,7 +124,7 @@ index d6ff530..2055a3b 100644
 -					addMultiBodyFrictionConstraint(cp.m_lateralFrictionDir2, cp.m_appliedImpulseLateral2, manifold, frictionIndex, cp, colObj0, colObj1, relaxation, infoGlobal, cp.m_contactMotion2, cp.m_frictionCFM);
 +					addMultiBodyFrictionConstraint(cp.m_lateralFrictionDir2, cp.m_appliedImpulseLateral2, manifold, frictionIndex, cp, colObj0, colObj1, relaxation, infoGlobal, motion ? motion->velocity.dot(cp.m_lateralFrictionDir2) : cp.m_contactMotion2,
 +                    cp.m_frictionCFM);
- 				solverConstraint.m_appliedImpulse = 0.f;
+                 // Keep the normal warm-start impulse already applied to the generalized velocities.
  				solverConstraint.m_appliedPushImpulse = 0.f;
        }
  
