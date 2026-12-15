@@ -28,6 +28,13 @@ inline void backSubstituteDense(const std::vector<double>& matrix, const std::ve
 // Reuse the elimination from solveDenseLinear when only the right-hand side changes.
 class DenseLinearFactorization {
 public:
+    void reuseMatrixStorage(std::vector<double>& workspace) {
+        if (!factors.empty()) {
+            workspace = std::move(factors);
+        }
+        pivots.clear();
+    }
+
     bool solve(std::vector<double> rhs, std::vector<double>& result) const {
         if (pivots.empty() || rhs.size() != pivots.size()) {
             return false;

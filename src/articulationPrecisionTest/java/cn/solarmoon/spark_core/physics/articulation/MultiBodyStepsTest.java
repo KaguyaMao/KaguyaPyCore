@@ -17,6 +17,49 @@ class MultiBodyStepsTest {
     }
 
     @Test
+    void levelAdvancesAtSixtyHertzWithOneCallbackPairPerStep() {
+        var space = new MultiBodySpace(new Vector3f(-10, -10, -10), new Vector3f(10, 10, 10),
+                PhysicsSpace.BroadphaseType.DBVT);
+        try {
+            space.setGravity(new Vector3f());
+            var material = new MultiBodyDefinition.Material(3, new Vector3d(1, 1, 1));
+            var body = new MultiBodyDefinition(material, false, false, List.of()).create();
+            MultiBodyInitialState.initialize(body, Vector3d.ZERO, Rotation3d.IDENTITY, new Vector3d(1, 0, 0),
+                    Vector3d.ZERO, new double[0], new double[0]);
+            space.addMultiBody(body);
+            int[] ticks = new int[2];
+            space.addTickListener(new PhysicsTickListener() {
+                public void prePhysicsTick(PhysicsSpace world, float dt) {
+                    assertEquals(1f / MultiBodySteps.LEVEL_STEP_HZ, dt);
+                    assertEquals(20, world.getSolverInfo().numIterations());
+                    ++ticks[0];
+                }
+
+                public void physicsTick(PhysicsSpace world, float dt) {
+                    assertEquals(1f / MultiBodySteps.LEVEL_STEP_HZ, dt);
+                    ++ticks[1];
+                }
+            });
+            try (var query = new MultiBodyQueries(space, body)) {
+                var point = new MultiBodyQueries.Point(-1, Vector3d.ZERO);
+                for (int step = 1; step <= MultiBodySteps.LEVEL_STEP_HZ; ++step) {
+                    double before = query.point(point).position().x();
+                    MultiBodySteps.stepLevel(space, 0);
+                    var after = query.point(point);
+                    // Semi-implicit integration advances with the damped end velocity.
+                    assertEquals(1.0 / MultiBodySteps.LEVEL_STEP_HZ,
+                            (after.position().x() - before) / after.velocity().x(), 1e-14);
+                    assertEquals(step, ticks[0]);
+                    assertEquals(step, ticks[1]);
+                }
+            }
+            space.removeMultiBody(body);
+        } finally {
+            space.destroy();
+        }
+    }
+
+    @Test
     void closedBoxFacesCarryGravityFromFirstStep() {
         double dt = 1.0 / 60;
         for (double initialGap : new double[]{0, .005}) {

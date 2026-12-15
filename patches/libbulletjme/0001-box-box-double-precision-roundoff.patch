@@ -1,0 +1,43 @@
+# Tier: core (shared by R1 animated belt and legacy D7)
+# Upstream file: src/main/native/bullet3/BulletCollision/CollisionDispatch/btBoxBoxDetector.cpp
+# Purpose: Evaluate box-box face SAT and clipping roundoff scaled in double-precision metres.
+diff --git a/src/main/native/bullet3/BulletCollision/CollisionDispatch/btBoxBoxDetector.cpp b/src/main/native/bullet3/BulletCollision/CollisionDispatch/btBoxBoxDetector.cpp
+index 4b51646..542cfd9 100644
+--- a/src/main/native/bullet3/BulletCollision/CollisionDispatch/btBoxBoxDetector.cpp
++++ b/src/main/native/bullet3/BulletCollision/CollisionDispatch/btBoxBoxDetector.cpp
+@@ -22,6 +22,7 @@ subject to the following restrictions:
+ #include "BulletCollision/CollisionShapes/btBoxShape.h"
+ 
+ #include <float.h>
++#include <limits>
+ #include <string.h>
+ 
+ btBoxBoxDetector::btBoxBoxDetector(const btBoxShape* box1, const btBoxShape* box2)
+@@ -284,6 +285,9 @@ int dBoxBox2(const btVector3& p1, const dMatrix3 R1,
+ 
+ 	// get vector from centers of box 1 to box 2, relative to box 1
+ 	p = p2 - p1;
++    // Include the centres, extents and the dot products in the face test.
++    const btVector3 scale = p1.absolute() + p2.absolute() + side1.absolute() + side2.absolute();
++    const btScalar faceRoundoff = 16 * std::numeric_limits<btScalar>::epsilon() * scale[scale.maxAxis()];
+ 	dMULTIPLY1_331(pp, R1, p);  // get pp = p relative to body 1
+ 
+ 	// get side lengths / 2
+@@ -327,7 +331,7 @@ int dBoxBox2(const btVector3& p1, const dMatrix3 R1,
+ 
+ #define TST(expr1, expr2, norm, cc)    \
+ 	s2 = btFabs(expr1) - (expr2);      \
+-	if (s2 > 0) return 0;              \
++	if (s2 > faceRoundoff) return 0;              \
+ 	if (s2 > s)                        \
+ 	{                                  \
+ 		s = s2;                        \
+@@ -645,7 +649,7 @@ int dBoxBox2(const btVector3& p1, const dMatrix3 R1,
+ 		for (i = 0; i < 3; i++) point[cnum * 3 + i] =
+ 									center[i] + k1 * Rb[i * 4 + a1] + k2 * Rb[i * 4 + a2];
+ 		dep[cnum] = Sa[codeN] - dDOT(normal2, point + cnum * 3);
+-		if (dep[cnum] >= 0)
++		if (dep[cnum] >= -faceRoundoff)
+ 		{
+ 			ret[cnum * 2] = ret[j * 2];
+ 			ret[cnum * 2 + 1] = ret[j * 2 + 1];

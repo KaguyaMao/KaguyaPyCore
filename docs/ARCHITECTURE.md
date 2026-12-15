@@ -2,6 +2,10 @@
 
 更新时间：2026-10-22
 
+`physics.articulation` 提供双精度定义、材料映射、入世界前多体初态和物理线程只读查询。
+惯性试算使用私有拓扑快照。凸体距离查询读取已安装子形状的顶点及碰撞姿态。
+[ARTICULATION_API](ARTICULATION_API.md)
+
 ## 组件关系
 
 `SparkCore` 是 Java `@Mod` 入口，在模组构造阶段加载并校验原生库、注册网络通道和 Forge
@@ -19,12 +23,16 @@
 - 最新不可变 `PhysicsFrameSnapshot`；
 - `PhysicsChunkManager` 与 `BlockShapeManager`；
 - 通用 `TrackRun` 运行段管理。
+- 每次 native update 前生成不可变 `SubstepStamp`；接触快照携带同一个 solve ID 和 dt，
+  重建 world 保留累计模拟时间并更换 epoch。详见 `SOLVER_CONTRACT.md`。
+- 解后发布在车体的步后事件之前复制本侧及对侧的世界见证。 [接触合同](SOLVER_CONTRACT.md#contact-solver)
 
 ## 数据流
 
 主线程到物理线程：
 
-1. Level tick 抓取实体 AABB 和上一帧地形激活范围。
+1. Level tick 只抓取显式 `PhysicsVehicle` 实体 AABB 和上一帧地形激活范围；普通实体不创建
+   物理代理、不采集姿态、不进入逐子步事件调度。
 2. 调用方通过 `PhysicsTasks`、`PhysicsLevel.submitTask` 或 `submitImmediateTask` 投递原生操作。
    返回 Future 的入口都经过同一接纳门，关闭竞态不会留下挂起 Future。
 3. 单飞调度确保最多只有一个待执行物理帧。
@@ -32,7 +40,8 @@
 物理线程：
 
 1. 处理任务、实体附着姿态和已完成的地形计划。
-2. 以 `1/60s` 连续推进三个子步。
+2. 连续推进三个 `1/60s` 基础步；每基础步按最大 owner 请求细分 N 次原生 update，dt 为
+   `stepSeconds=1/(60*N)`，并对世界应用最大迭代请求。两类请求在 Level teardown 释放。
 3. 将 body 位姿、AABB、速度和状态复制为不可变帧，并附上各阶段耗时与工作量计数供诊断。
 4. 将 `TrackRun` link 状态复制为不可变快照。
 
@@ -46,7 +55,8 @@
 
 1. 主线程从 `LevelChunk` 生成 `SectionSnapshot`。
 2. 最多两个 builder 线程把方块碰撞箱合并为 `TerrainShapePlan`。
-3. 物理线程将计划转换为 `CompoundCollisionShape` 和静态刚体。
+3. 物理线程精确合并激活区段的并集，每个长方体为一个独立静态盒，统一持有来源版本；
+   边界相同的盒复用刚体，跨区段编辑和卸载会重新规划剩余几何。见 `TERRAIN_COLLISION.md`。
 
 通用地形消费者可以通过 `requestRegion(consumerId, bounds)` 声明不参与 `TERRAIN` 激活
 查询的区域，调用 `snapshotRegion` 获取 detached geometry，并在短暂的 `withRevisionToken`

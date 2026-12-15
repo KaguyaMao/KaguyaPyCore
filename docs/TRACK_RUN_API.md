@@ -6,10 +6,18 @@
 
 ## 1. 目标
 
+可选双精度多体 API 提供通用多体定义、材料映射和已安装材料凸体的只读距离。
+该 API 目前由显式多体入口提供。[ARTICULATION_API](ARTICULATION_API.md)
+
 为下游提供通用动态履带运行段的物理创建、销毁和状态读取能力。核心库不认识车型、轮角色、
 模型骨骼或渲染对象。
 
 ## 2. 已实现类型
+
+1.4.8 保持 TrackRun 结构 API；细分求解由 `PhysicsLevel.substepStamp` 与接触快照标识。
+运行段消费者可从解后事件读取同次接触的两侧世界点。 [接触合同](SOLVER_CONTRACT.md#contact-solver)
+不可把仍为 60 Hz 的 `physicsFrame` 当成每次 native update 的唯一身份。
+移动端点 JNI 实验位于测试 source set，未进入 TrackRun 创建/销毁或发布制品。
 
 ```text
 src/main/kotlin/cn/solarmoon/spark_core/physics/track/
@@ -99,6 +107,8 @@ linkBodyIds
 - `poseEpoch` 在 reset/teleport 时递增；不同 epoch 的快照不得插值。
 - `physicsFrame` 是 `PhysicsLevel.tickCount`，与 `PhysicsFrameSnapshot.tick` 同一计数器，
   因此两类快照可按帧号对齐。
+  1.4.4 起它仍是 60 Hz 基础时钟；细分 update 共用此值，`revision` 随每次发布递增。
+  对齐帧末车体时使用该基础步最后的 publication，不能仅按 tick 去重。见 `SOLVER_CONTRACT.md`。
 - `PhysicsFrameSnapshot.metrics` 提供帧调度分项耗时、合并/丢帧请求计数和 body/回调访问计数，仅供诊断；不属于
   TrackRun 语义、不参与插值，也不是性能验收阈值。
 - `linkBodyIds` 按 spec 顺序给出每个 link 的稳定 `bodyId`，供下游关联外部约束与接触，

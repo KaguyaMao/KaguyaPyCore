@@ -6,6 +6,7 @@ import com.jme3.bullet.collision.shapes.EmptyShape;
 import com.jme3.math.Vector3f;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -27,16 +28,26 @@ class TangentCaptureTest {
     private static Vector3d pin(double[] height) {
         double[] angle = new double[2];
         for (int i = 0; i < 2; ++i) {
-            double dz = Z[i + 1] - Z[i];
-            double dy = height[i + 1] - height[i];
-            angle[i] = Math.atan2(dy, dz) + Math.asin((R[i] - R[i + 1]) / Math.hypot(dz, dy));
+            angle[i] = tangentAngle(height, i);
         }
         double bisector = .5 * (angle[0] + angle[1]);
         double reach = R[1] / Math.cos(.5 * (angle[1] - angle[0]));
         return new Vector3d(0, height[1] - reach * Math.cos(bisector), Z[1] + reach * Math.sin(bisector));
     }
 
-    private static Vector3d[] derivatives(double[] heights) {
+    private static double tangentAngle(double[] height, int first) {
+        int last = first + 1;
+        double dz = Z[last] - Z[first];
+        double dy = height[last] - height[first];
+        return Math.atan2(dy, dz) + Math.asin((R[first] - R[last]) / Math.hypot(dz, dy));
+    }
+
+    private static Vector3d guidePin(double[] height, int index) {
+        double angle = tangentAngle(height, index == 0 ? 0 : 1);
+        return new Vector3d(0, height[index] - R[index] * Math.cos(angle), Z[index] + R[index] * Math.sin(angle));
+    }
+
+    private static Vector3d[] derivatives(double[] heights, Function<double[], Vector3d> pinPosition) {
         Vector3d[] columns = new Vector3d[3];
         double delta = 1e-5;
         for (int i = 0; i < columns.length; ++i) {
@@ -44,7 +55,7 @@ class TangentCaptureTest {
             var minus = heights.clone();
             plus[i] += delta;
             minus[i] -= delta;
-            columns[i] = pin(plus).subtract(pin(minus)).multiply(.5 / delta);
+            columns[i] = pinPosition.apply(plus).subtract(pinPosition.apply(minus)).multiply(.5 / delta);
         }
         return columns;
     }
@@ -117,11 +128,18 @@ class TangentCaptureTest {
 
     @Test
     void movingJunctionTransmitsLoadToAllThreeCenters() {
-        verifyMovingJunction(false);
-        verifyMovingJunction(true);
+        verifyMovingCapture(false, 0, 2, TangentCaptureTest::pin);
+        verifyMovingCapture(true, 0, 2, TangentCaptureTest::pin);
     }
 
-    private void verifyMovingJunction(boolean reverse) {
+    @Test
+    void theFirstAndLastGuidePinsDistributeReactionToTheirAdjacentWheel() {
+        verifyMovingCapture(false, 0, 1, height -> guidePin(height, 0));
+        verifyMovingCapture(true, 1, 2, height -> guidePin(height, 2));
+    }
+
+    private static void verifyMovingCapture(boolean reverse, int first, int last,
+                                             Function<double[], Vector3d> pinPosition) {
         var space = new MultiBodySpace(new Vector3f(-10, -10, -10), new Vector3f(10, 10, 10),
                 PhysicsSpace.BroadphaseType.DBVT);
         try {
@@ -139,7 +157,7 @@ class TangentCaptureTest {
             wheels.getLink(1).addCollider(new EmptyShape(false));
             var end = new MultiBodyDefinition(material, false, false, List.of()).create();
             var preload = new Vector3d(0, .05, .125);
-            MultiBodyInitialState.initialize(end, pin(height).add(preload), Rotation3d.IDENTITY,
+            MultiBodyInitialState.initialize(end, pinPosition.apply(height).add(preload), Rotation3d.IDENTITY,
                     Vector3d.ZERO, Vector3d.ZERO, new double[0], new double[0]);
             end.addBaseCollider(new EmptyShape(false));
             space.setGravity(new Vector3f());
@@ -150,13 +168,17 @@ class TangentCaptureTest {
             var c = new MultiBodyAttachment.Circle(2, R[2]);
             assertThrows(IllegalArgumentException.class, () -> MultiBodyAttachment.captureTangent(
                     space, end, COM, wheels, -1, a, a, c, 300, 12, 10));
+            List<MultiBodyAttachment.Circle> circles = List.of(a, b, c);
+            var endpoint = circles.get(reverse ? last : first);
+            var neighbor = circles.get(reverse ? first : last);
             try (var query = new MultiBodyQueries(space, wheels);
                  var endQuery = new MultiBodyQueries(space, end);
-                 var capture = MultiBodyAttachment.captureTangent(space, end, COM, wheels, -1,
-                         reverse ? c : a, b, reverse ? a : c, 300, 12, 10)) {
+                 var capture = last - first == 2
+                         ? MultiBodyAttachment.captureTangent(space, end, COM, wheels, -1, endpoint, b, neighbor, 300, 12, 10)
+                         : MultiBodyAttachment.captureTangent(space, end, COM, wheels, -1, endpoint, neighbor, 300, 12, 10)) {
                 for (int step = 0; step < 3; ++step) {
-                    var separation = endQuery.point(COM).position().subtract(pin(height));
-                    var jacobian = derivatives(height);
+                    var separation = endQuery.point(COM).position().subtract(pinPosition.apply(height));
+                    var jacobian = derivatives(height, pinPosition);
                     MultiBodySteps.step60(space, 0);
                     double[] values = capture.impulses();
                     var impulse = new Vector3d(values[0], values[1], values[2]);
@@ -170,7 +192,9 @@ class TangentCaptureTest {
                         double feedback = wheels.getLink(i).constraintForce(null).y;
                         assertEquals(transmitted, DT * feedback, DT * Math.ulp((float) feedback) + 2e-9);
                         if (step == 0) {
-                            assertTrue(Math.abs(transmitted) > 1e-4);
+                            if (i >= first && i <= last) {
+                                assertTrue(Math.abs(transmitted) > 1e-4);
+                            }
                             assertEquals(transmitted, MASS[i] * point.velocity().y(), 2e-8);
                         }
                     }

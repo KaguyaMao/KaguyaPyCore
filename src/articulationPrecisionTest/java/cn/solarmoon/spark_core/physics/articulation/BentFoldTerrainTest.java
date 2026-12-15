@@ -4,8 +4,11 @@ import cn.solarmoon.spark_core.physics.body.CollisionGroups;
 import com.jme3.bullet.MultiBody;
 import com.jme3.bullet.MultiBodySpace;
 import com.jme3.bullet.PhysicsSpace;
+import com.jme3.bullet.RotationOrder;
 import com.jme3.bullet.collision.shapes.EmptyShape;
+import com.jme3.bullet.joints.New6Dof;
 import com.jme3.bullet.objects.PhysicsRigidBody;
+import com.jme3.math.Matrix3f;
 import com.jme3.math.Vector3f;
 import com.simsilica.mathd.Quatd;
 import com.simsilica.mathd.Vec3d;
@@ -38,7 +41,7 @@ class BentFoldTerrainTest {
 
     private record Edge(Vector3d point, Vector3d normal, PhysicsRigidBody terrain) {}
     private record Bend(double[] geometry, double axialSpeed, double lateral) {}
-    private enum ExtraCollider { NONE, ORDINARY_LINK, RIGID_BODY, RIGID_ANCHOR }
+    private enum ExtraCollider { NONE, ORDINARY_LINK, SINGLE_SPAN, RIGID_BODY, RIGID_ANCHOR, JOINTED_ANCHOR }
     private record Step(double[] before, double[] after, List<MultiBodySteps.MaterialImpulse> history,
                         Edge[] expected, double[] installedDistance, double[] captureImpulse) {}
 
@@ -268,6 +271,11 @@ class BentFoldTerrainTest {
     }
 
     @Test
+    void anUnloadedSingleSpanKeepsTheLoadedMiterRejectionTransactional() {
+        checkRejectedMiter(SHORT, false, false, false, ExtraCollider.SINGLE_SPAN, false);
+    }
+
+    @Test
     void aResponsiveRigidBodyDoesNotAdvanceWhenTheMiterRejects() {
         checkRejectedMiter(SHORT, false, false, false, ExtraCollider.RIGID_BODY, false);
     }
@@ -275,6 +283,11 @@ class BentFoldTerrainTest {
     @Test
     void aRigidEndCaptureDoesNotAdvanceWhenTheMiterRejects() {
         checkRejectedMiter(SHORT, false, false, false, ExtraCollider.RIGID_ANCHOR, false);
+    }
+
+    @Test
+    void aJointedRigidEndCaptureDoesNotAdvanceWhenTheMiterRejects() {
+        checkRejectedMiter(SHORT, false, false, false, ExtraCollider.JOINTED_ANCHOR, false);
     }
 
     @Test
@@ -465,6 +478,25 @@ class BentFoldTerrainTest {
         checkRejectedMiter(geometry, preload, applyAxialLoad, attached, ExtraCollider.NONE, false);
     }
 
+    private static PhysicsRigidBody addCaptureAnchor(MultiBodySpace space, Vector3d point, float mass) {
+        var body = new PhysicsRigidBody(new EmptyShape(false), mass);
+        body.setPhysicsLocationDp(new Vec3d(point.x(), point.y(), point.z()));
+        body.setLinearVelocityDp(new Vec3d(0, -.35, 0));
+        body.setDamping(0, 0);
+        body.setCollisionGroup(CollisionGroups.PHYSICS_BODY);
+        body.setCollideWithGroups(CollisionGroups.NONE);
+        space.addCollisionObject(body);
+        return body;
+    }
+
+    private static MaterialSpanShape installUnloadedSpan(MultiBodySpace space, MultiBody tree) {
+        // The probe borrows the fold link and adds no mass, contact, or joint rows.
+        var start = new MultiBodyQueries.Point(FOLD.link(), new Vector3d(0, 0, 3));
+        var end = new MultiBodyQueries.Point(FOLD.link(), new Vector3d(1, .25, 3));
+        var surface = new MultiBodyQueries.Surface(start, end, -1, Z);
+        return new MaterialSpanShape(space, tree.getLink(FOLD.link()).getCollider(), surface, HALF_HEIGHT, HALF_WIDTH);
+    }
+
     private static void checkRejectedMiter(double[] geometry, boolean preload, boolean applyAxialLoad,
                                            boolean attached, ExtraCollider extra, boolean loadInPreTick) {
         var space = new MultiBodySpace(new Vector3f(-10, -10, -10), new Vector3f(10, 10, 10),
@@ -476,18 +508,23 @@ class BentFoldTerrainTest {
                 var collider = tree.getLink(1).addCollider(new ExactBoxShape(new Vector3d(.125, .125, .125)));
                 collider.setCollisionGroup(CollisionGroups.PHYSICS_BODY);
                 collider.setCollideWithGroups(CollisionGroups.NONE);
+            } else if (extra == ExtraCollider.SINGLE_SPAN) {
+                var collider = tree.getLink(FOLD.link()).addCollider(new EmptyShape(false));
+                collider.setCollisionGroup(CollisionGroups.TRACK_LINK);
+                collider.setCollideWithGroups(CollisionGroups.NONE);
             }
             space.addMultiBody(tree);
             PhysicsRigidBody rigid = null;
-            if (extra == ExtraCollider.RIGID_ANCHOR) {
+            PhysicsRigidBody jointBody = null;
+            if (extra == ExtraCollider.RIGID_ANCHOR || extra == ExtraCollider.JOINTED_ANCHOR) {
                 var anchor = end(geometry, 2);
-                rigid = new PhysicsRigidBody(new EmptyShape(false), 6);
-                rigid.setPhysicsLocationDp(new Vec3d(anchor.x(), anchor.y(), anchor.z()));
-                rigid.setLinearVelocityDp(new Vec3d(0, -.35, 0));
-                rigid.setDamping(0, 0);
-                rigid.setCollisionGroup(CollisionGroups.PHYSICS_BODY);
-                rigid.setCollideWithGroups(CollisionGroups.NONE);
-                space.addCollisionObject(rigid);
+                boolean jointed = extra == ExtraCollider.JOINTED_ANCHOR;
+                rigid = addCaptureAnchor(space, anchor, jointed ? 3 : 6);
+                if (jointed) {
+                    jointBody = addCaptureAnchor(space, anchor, 3);
+                    space.addJoint(new New6Dof(rigid, jointBody, new Vector3f(), new Vector3f(),
+                            new Matrix3f(), new Matrix3f(), RotationOrder.XYZ));
+                }
             } else if (extra == ExtraCollider.RIGID_BODY) {
                 rigid = new PhysicsRigidBody(new ExactBoxShape(new Vector3d(.125, .125, .125)), 6);
                 rigid.setPhysicsLocationDp(new Vec3d(0, 1, 0));
@@ -503,7 +540,8 @@ class BentFoldTerrainTest {
             try (var query = new MultiBodyQueries(space, tree);
                  var pair = new MaterialSpanShape.FoldPair(space, tree.getLink(0).getCollider(),
                          tree.getLink(2).getCollider(), LEFT, FOLD, RIGHT, -1, Z, HALF_HEIGHT, HALF_WIDTH);
-                 var capture = extra == ExtraCollider.RIGID_ANCHOR
+                 var span = extra == ExtraCollider.SINGLE_SPAN ? installUnloadedSpan(space, tree) : null;
+                 var capture = extra == ExtraCollider.RIGID_ANCHOR || extra == ExtraCollider.JOINTED_ANCHOR
                          ? MultiBodyAttachment.capture(space, tree, RIGHT, rigid, Vector3d.ZERO, 600, 30, 5) : null;
                  var suspension = attached ? new Suspension(space, tree, geometry) : null) {
                 if (preload) {
@@ -548,6 +586,8 @@ class BentFoldTerrainTest {
                 var chassisBefore = suspension == null ? null : suspension.snapshot();
                 var rigidBefore = rigid == null ? null : rigid.getPhysicsLocationDp(null);
                 var rigidVelocity = rigid == null ? null : rigid.getLinearVelocityDp(null);
+                var jointBodyBefore = jointBody == null ? null : jointBody.getPhysicsLocationDp(null);
+                var jointBodyVelocity = jointBody == null ? null : jointBody.getLinearVelocityDp(null);
                 var captureBefore = capture == null ? null : capture.impulses();
                 var failure = assertThrows(IllegalStateException.class,
                         () -> MultiBodySteps.step60WithMaterialImpulses(space, 0, tree));
@@ -562,6 +602,10 @@ class BentFoldTerrainTest {
                 if (rigid != null) {
                     assertEquals(rigidBefore, rigid.getPhysicsLocationDp(null));
                     assertEquals(rigidVelocity, rigid.getLinearVelocityDp(null));
+                }
+                if (jointBody != null) {
+                    assertEquals(jointBodyBefore, jointBody.getPhysicsLocationDp(null));
+                    assertEquals(jointBodyVelocity, jointBody.getLinearVelocityDp(null));
                 }
                 if (capture != null) {
                     assertArrayEquals(captureBefore, capture.impulses());
@@ -707,17 +751,47 @@ class BentFoldTerrainTest {
         auditSharedSuspension(16, 30);
     }
 
+    @Test
+    void sixteenPairsRetainSupportAlongsideAnIndependentRigidJoint() {
+        auditSharedSuspension(16, 30, true);
+    }
+
+    private static List<PhysicsRigidBody> addIndependentJoint(MultiBodySpace space) {
+        var shape = new ExactBoxShape(new Vector3d(.125, .125, .125));
+        var first = new PhysicsRigidBody(shape, 2);
+        var second = new PhysicsRigidBody(shape, 1);
+        var bodies = List.of(first, second);
+        for (var body : bodies) {
+            body.setPhysicsLocationDp(new Vec3d(0, 8, 0));
+            body.setDamping(0, 0);
+            body.setCollisionGroup(CollisionGroups.PHYSICS_BODY);
+            body.setCollideWithGroups(CollisionGroups.NONE);
+            space.addCollisionObject(body);
+        }
+        second.setLinearVelocityDp(new Vec3d(0, 3, 0));
+        // The default linear rows constrain the velocity at the shared pivot.
+        var joint = new New6Dof(first, second, new Vector3f(), new Vector3f(),
+                new Matrix3f(), new Matrix3f(), RotationOrder.XYZ);
+        space.addJoint(joint);
+        return bodies;
+    }
+
     private static void auditSharedSuspension(int count) {
         auditSharedSuspension(count, 0);
     }
 
     private static void auditSharedSuspension(int count, int supportSteps) {
+        auditSharedSuspension(count, supportSteps, false);
+    }
+
+    private static void auditSharedSuspension(int count, int supportSteps, boolean independentJoint) {
         var space = new MultiBodySpace(new Vector3f(-32, -32, -32), new Vector3f(32, 32, 32),
                 PhysicsSpace.BroadphaseType.DBVT);
         var pairs = new ArrayList<MaterialSpanShape.FoldPair>();
         var fitted = new ArrayList<CapturedWheel>();
         try {
             space.setGravity(new Vector3f());
+            var rigidBodies = independentJoint ? addIndependentJoint(space) : List.<PhysicsRigidBody>of();
             var bends = new Bend[count];
             for (int pair = 0; pair < count; ++pair) {
                 bends[pair] = new Bend(BENT, pair % 2 == 0 ? .12 : -.12, 2 * pair - count + 1);
@@ -776,6 +850,10 @@ class BentFoldTerrainTest {
                 }
                 var history = MultiBodySteps.step60WithMaterialImpulses(space, 0, belt);
                 var captureY = auditCommonChassis(fitted, material, frameMotion);
+                for (var rigidBody : rigidBodies) {
+                    // The shared speed is the original 3 N s divided by the 3 kg total mass.
+                    assertEquals(1, rigidBody.getLinearVelocityDp(null).y, 2e-7);
+                }
                 for (int pair = 0; pair < count; ++pair) {
                     int firstLink = pair * 3;
                     var samples = history.stream().filter(load -> load.carrierLink() >= firstLink

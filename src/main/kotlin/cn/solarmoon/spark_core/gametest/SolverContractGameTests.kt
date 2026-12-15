@@ -166,8 +166,8 @@ object SolverContractGameTests {
     fun firstContactUsesProductionSecondTangentAndResolvedImpulse(helper: GameTestHelper) {
         val physics = PhysicsLevel("contact-contract-test", helper.level)
         val probe = ContactProbe(physics)
-        val first = AtomicReference<ContactSnapshot>()
-        val opposite = AtomicReference<ContactSnapshot>()
+        val first = AtomicReference<PhysicsBodyEvent.ResolvedContact>()
+        val opposite = AtomicReference<PhysicsBodyEvent.ResolvedContact>()
         val resolved = AtomicInteger()
         val firstVelocity = AtomicReference<Float>()
         val firstPostStamp = AtomicReference<SubstepStamp>()
@@ -192,10 +192,10 @@ object SolverContractGameTests {
                     probe.plate = plate
                     plate.onResolvedContact {
                         resolved.incrementAndGet()
-                        if (it.snapshot.normalImpulse > 0f) first.compareAndSet(null, it.snapshot)
+                        if (it.snapshot.normalImpulse > 0f) first.compareAndSet(null, it)
                     }
                     floor.onResolvedContact {
-                        if (it.snapshot.normalImpulse > 0f) opposite.compareAndSet(null, it.snapshot)
+                        if (it.snapshot.normalImpulse > 0f) opposite.compareAndSet(null, it)
                     }
                     plate.onPostPhysicsTick {
                         firstVelocity.compareAndSet(null, plate.getLinearVelocity(null).x)
@@ -211,9 +211,14 @@ object SolverContractGameTests {
                 try {
                     helper.assertTrue(probe.conceived > 0 && probe.processed > 0, "both contact event paths must fire")
                     helper.assertTrue((firstVelocity.get() ?: 0f) > .01f, "first solve ignored conceived target")
-                    val a = first.get()
-                    val b = opposite.get()
-                    helper.assertTrue(a != null && b != null && resolved.get() > 0, "resolved contacts missing")
+                    val firstContact = first.get()
+                    val oppositeContact = opposite.get()
+                    helper.assertTrue(firstContact != null && oppositeContact != null && resolved.get() > 0,
+                        "resolved contacts missing")
+                    val a = firstContact.snapshot
+                    val b = oppositeContact.snapshot
+                    helper.assertTrue(firstContact.otherPoint == b.point && oppositeContact.otherPoint == a.point,
+                        "Resolved contact witnesses were not reciprocal: $firstContact $oppositeContact")
                     helper.assertTrue(a.selfId == b.otherId && a.otherId == b.selfId, "contact body identities reversed incorrectly")
                     helper.assertTrue(a.substepStamp != null && a.substepStamp == b.substepStamp &&
                         a.substepStamp == probe.conceivedStamp && a.substepStamp == firstPostStamp.get(),

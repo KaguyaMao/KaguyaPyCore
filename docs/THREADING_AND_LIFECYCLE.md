@@ -5,6 +5,12 @@
 
 ## 线程所有权
 
+多体定义和初态用于入世界和安装碰撞体前。活动查询绑定世界创建线程，Java 和 JNI 校验
+归属，返回独立的双精度数值。材料凸体的距离查询需要该形状仍安装在已加入世界的载体上。
+移除或重建载体时按材料绑定的生命周期退休查询。[多体 API](ARTICULATION_API.md)
+
+解后事件在物理线程复制两侧世界点。调用方可连同同子步样本戳保存 `Vec3` 数值。 [接触合同](SOLVER_CONTRACT.md#contact-solver)
+
 Minecraft 主线程可以：
 
 - 读取 Level、Chunk、BlockState 和 Entity；
@@ -31,14 +37,29 @@ Minecraft 主线程可以：
 
 ## 固定步进
 
+1.4.8 在每次 native update 前由物理线程发布 `SubstepStamp`，Pre/contact/resolved/Post
+共用这一不可变值。主线程可读取已发布值，不能用它反向驱动物理或替代任务队列。
+`substep` 在同一 Level 生命周期内逐次尝试递增。恢复世界后更换 epoch，下一次尝试从
+已经积分的时间开始。双精度 Pre 拒绝不推进模拟时间；进入原生 Post 后即使发布抛异常，
+该步的已积分时间仍在退出原生调用时记入。恢复不会重新执行已经运行的 Pre 回调。
+
 Minecraft 目标 tick rate 为 20 Hz，物理目标为 60 Hz。因此每次 Level tick 请求一帧，
-物理线程执行三个 `1/60s` 子步。`stepQueued` 保证最多一个待执行帧；物理跟不上时增加
-`droppedFrameCount`，不会无限堆积导致延迟持续增长。
+物理线程执行三个 `1/60s` 基础步。1.4.7 起 `stepQueued` 保证最多一个 worker 任务；
+忙时请求将三个固定步计入 `PhysicsStepBacklog`，不丢弃模拟时间。每批最多消化十二个基础步，
+余量由后续 worker 任务继续处理；dt 不变，附着实体使用主线程最近复制的姿态。
+`droppedFrameCount` 保留兼容名称，现在统计合并请求。持续超载仍会积压，消费者必须检查
+模拟时间/游戏时间/实际时间和 worker 耗时，不能把时间预算守恒当作实时性能通过。
+
+1.4.4 起，每个 60 Hz 基础步可按 `solverSubsteps` 的最大 owner 请求细分 1..8 次。
+`tickCount` 每基础步增加一次；`stepSeconds` 是 `1/(60*N)`，Pre/contact/resolved/Post 和
+TrackRun publish 每原生 update 执行。`metrics.substepCount` 统计实际 update 数，帧末快照仍只采集一次。
+`solverIterations` 在基础步边界应用于整个世界。两个请求表仅管理数值，可跨线程登记，
+原生变更仍只由物理线程执行；teardown 清空并关闭请求表。完整契约见 [`SOLVER_CONTRACT.md`](SOLVER_CONTRACT.md)。
 
 `PhysicsFrameSnapshot.metrics` 提供逐帧诊断：主线程 terrain 调度与实体姿态复制、物理线程排队、
 FRAME_PRE/ALL 任务、附着姿态更新、terrain body apply、三次 Bullet update、每子步前后回调和帧末
 body capture。若多个主线程请求在同一个 worker 帧执行前合并，terrain 调度时间和调用次数会累计，
-并记录其中被 `stepQueued` 丢弃的请求数；这些指标用于定位，不改变调度和验收语义。
+并记录其中被 `stepQueued` 合并的请求数；这些指标用于定位，不构成实时性能通过证据。
 World update 前后的回调各遍历一次 `pcoList`，对应访问数也单独记录；快照同时报告 body、dynamic、
 static、kinematic、terrain 和 terrain-activation 数量。
 
@@ -85,6 +106,11 @@ NEW -> STARTING -> RUNNING -> STOPPING -> STOPPED
 world 初始化失败或连续三次恢复失败会进入 `FAILED`。`FAILED` 仍保留可观测状态，但必须走
 完整 teardown；不会只清引用而留下 native 对象。
 
+2026-11-15 工作树的 `WorldRebuildParticipant` 在同一物理线程按注册顺序执行：先在旧world
+销毁前关闭外部原生会话，再重建world、递增epoch、重加registered body/joint、rebind地形，
+最后调用 `afterWorldRebuild`。原生句柄不能跨epoch复用。回调失败终止恢复，不能继续推进
+持有旧world引用的求解器；普通关闭仍走独立的shutdown participant。
+
 关闭是幂等的；非物理线程调用 `close()` 会等待 `closeAsync()` 最多十秒，物理线程自身调用
 不会阻塞（否则会死锁在必须由它执行的清理上）。等待超时只记录“尚未完成”，不会调用
 `shutdownNow()`，因为那会取走唯一已排队的 cleanup 任务，把暂时变慢变成永久泄漏。
@@ -112,6 +138,10 @@ world 初始化失败或连续三次恢复失败会进入 `FAILED`。`FAILED` �
 
 `PhysicsFrameSnapshot` 一次性包含 tick、body frame 表、稳定 id 表、地形激活 AABB、
 worker 处理耗时、完成时间、world epoch 和 `PhysicsStepMetrics`。构造时复制 Map/List，发布后不再修改。
+
+在可选双精度 Level 中，物理 worker 在发布前读取活动碰撞体的双精度位置及刚体运动，
+并以每棵多体树一次只读 JNI 调用采集各连杆的世界速度。Level 重建时按新世界及已
+重加的树重新读数。[验证](TESTING.md#真实-level-的带载移除重建与快照精度)
 
 `stepNanos` 是物理 worker 从开始处理该帧到快照构造完成的总耗时；它不包含主线程请求前的
 terrain/cache 调度与实体姿态采集。`metrics` 分项记录请求侧累计地形调度（含合并调用与丢弃帧数）、

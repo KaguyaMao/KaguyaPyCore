@@ -1,0 +1,91 @@
+# Tier: core (required by R1 animated belt and legacy D7)
+# Upstream file: src/main/native/bullet3/BulletDynamics/Featherstone/btMultiBodyConstraintSolver.cpp
+# Purpose: (1) Honour desiredVelocity (contactMotion1/2) on multibody friction rows,
+#          (2) preserve cached lateral friction directions,
+#          (3) reserve m_jacobians/m_deltaVelocitiesUnitImpulse from declared constraint rows,
+#          (4) keep exact representable deltaImpulse = sum - c.m_appliedImpulse.
+diff --git a/src/main/native/bullet3/BulletDynamics/Featherstone/btMultiBodyConstraintSolver.cpp b/src/main/native/bullet3/BulletDynamics/Featherstone/btMultiBodyConstraintSolver.cpp
+index 2788367..d6ff530 100644
+--- a/src/main/native/bullet3/BulletDynamics/Featherstone/btMultiBodyConstraintSolver.cpp
++++ b/src/main/native/bullet3/BulletDynamics/Featherstone/btMultiBodyConstraintSolver.cpp
+@@ -1,3 +1,6 @@
++// Altered solver: KaguyaPyCore double-precision Featherstone patches (see patches/libbulletjme/).
++#include <cstdint>
++#include <limits>
+ /*
+ Bullet Continuous Collision Detection and Physics Library
+ Copyright (c) 2013 Erwin Coumans  http://bulletphysics.org
+@@ -282,7 +285,8 @@ btScalar btMultiBodyConstraintSolver::resolveSingleConstraintRowGeneric(const bt
+ 	}
+ 	else
+ 	{
+-		c.m_appliedImpulse = sum;
++		deltaImpulse = sum - btScalar(c.m_appliedImpulse);
++        c.m_appliedImpulse = sum;
+ 	}
+ 
+ 	if (c.m_multiBodyA)
+@@ -786,7 +790,8 @@ void btMultiBodyConstraintSolver::setupMultiBodyContactConstraint(btMultiBodySol
+ 
+ 	{
+ 		btScalar positionalError = 0.f;
+-		btScalar velocityError = restitution - rel_vel;  // * damping;	//note for friction restitution is always set to 0 (check above) so it is acutally velocityError = -rel_vel for friction
++		const bool movingContact = isFriction && desiredVelocity != 0;
++        btScalar velocityError = (movingContact ? desiredVelocity : restitution) - rel_vel;
+ 		if (isFriction)
+ 		{
+ 			positionalError = -distance * erp / infoGlobal.m_timeStep;
+@@ -1332,7 +1337,11 @@ void btMultiBodyConstraintSolver::convertMultiBodyContact(btPersistentManifold*
+ 			///this will give a conveyor belt effect
+ 			///
+ 
+-			btPlaneSpace1(cp.m_normalWorldOnB, cp.m_lateralFrictionDir1, cp.m_lateralFrictionDir2);
++			const bool useCachedDirections = (infoGlobal.m_solverMode & SOLVER_ENABLE_FRICTION_DIRECTION_CACHING) &&
++                (cp.m_contactPointFlags & BT_CONTACT_FLAG_LATERAL_FRICTION_INITIALIZED);
++            if (!useCachedDirections) {
++                btPlaneSpace1(cp.m_normalWorldOnB, cp.m_lateralFrictionDir1, cp.m_lateralFrictionDir2);
++            }
+ 			cp.m_lateralFrictionDir1.normalize();
+ 			cp.m_lateralFrictionDir2.normalize();
+ 
+@@ -1354,7 +1363,7 @@ void btMultiBodyConstraintSolver::convertMultiBodyContact(btPersistentManifold*
+ 				}
+ 				rollingFriction--;
+ 			}
+-			if (!(infoGlobal.m_solverMode & SOLVER_ENABLE_FRICTION_DIRECTION_CACHING) || !(cp.m_contactPointFlags & BT_CONTACT_FLAG_LATERAL_FRICTION_INITIALIZED))
++			if (!useCachedDirections)
+ 			{ /*
+ 				cp.m_lateralFrictionDir1 = vel - cp.m_normalWorldOnB * rel_vel;
+ 				btScalar lat_rel_vel = cp.m_lateralFrictionDir1.length2();
+@@ -1401,7 +1410,7 @@ void btMultiBodyConstraintSolver::convertMultiBodyContact(btPersistentManifold*
+ 
+ 				if ((infoGlobal.m_solverMode & SOLVER_USE_2_FRICTION_DIRECTIONS))
+ 					addMultiBodyFrictionConstraint(cp.m_lateralFrictionDir2, cp.m_appliedImpulseLateral2, manifold, frictionIndex, cp, colObj0, colObj1, relaxation, infoGlobal, cp.m_contactMotion2, cp.m_frictionCFM);
+-				solverConstraint.m_appliedImpulse = 0.f;
++                // Keep the normal warm-start impulse already applied to the generalized velocities.
+ 				solverConstraint.m_appliedPushImpulse = 0.f;
+       }
+ 
+@@ -1434,6 +1443,22 @@ void btMultiBodyConstraintSolver::convertContacts(btPersistentManifold** manifol
+ 		}
+ 	}
+ 
++    const auto velocitySize = [](const btMultiBody* body) -> std::uint64_t {
++        return body ? std::uint64_t(body->getNumDofs()) + 6 : 0;
++    };
++    const auto maxCapacity = std::uint64_t(std::numeric_limits<int>::max());
++    auto required = std::uint64_t(m_data.m_jacobians.size());
++    for (int index = 0; index < m_tmpNumMultiBodyConstraints && required <= maxCapacity; ++index) {
++        auto& constraint = *m_tmpMultiBodyConstraints[index];
++        const auto rowWidth = velocitySize(constraint.getMultiBodyA()) +
++                              velocitySize(constraint.getMultiBodyB());
++        required += rowWidth * constraint.getNumRows();
++    }
++    if (m_tmpNumMultiBodyConstraints > 0 && required <= maxCapacity) {
++        m_data.m_jacobians.reserve(static_cast<int>(required));
++        m_data.m_deltaVelocitiesUnitImpulse.reserve(static_cast<int>(required));
++    }
++
+ 	//also convert the multibody constraints, if any
+ 
+ 	for (int i = 0; i < m_tmpNumMultiBodyConstraints; i++)

@@ -31,7 +31,9 @@ inline std::optional<GuidedFoldTransaction::Binding> guidedFoldBinding(btMultiBo
     auto* right = tree.getLinkCollider(1);
     const auto* a = ContactCollider::lookup(tree, 0);
     const auto* b = ContactCollider::lookup(tree, 1);
-    if (!a || !b || a->neighborLink() != 1 || b->neighborLink() != 0) {
+    if (!a || !b || a->neighborLink() != 1 || b->neighborLink() != 0 ||
+        a->hasInterpolatedCrease() || b->hasInterpolatedCrease() || a->contactMotion() || b->contactMotion()) {
+        // The guided transaction moves a link-owned fold; an interpolated crease has none.
         return std::nullopt;
     }
     auto* first = dynamic_cast<MaterialHullOwner*>(left->getCollisionShape());

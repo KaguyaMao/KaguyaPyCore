@@ -1,0 +1,52 @@
+# Tier: core (shared by R1 animated belt and legacy D7)
+# Upstream files: src/main/native/glue/com_jme3_bullet_MultiBodySpace.cpp,
+#                 src/main/native/glue/com_jme3_bullet_PhysicsSpace.cpp
+# Purpose: Run forwardKinematics + updateCollisionObjectWorldTransforms before addMultiBody
+#          so broadphase proxies receive authored poses, and notify articulation::OwnerRemoval
+#          when removing multibodies or rigid bodies from a watched world.
+diff --git a/src/main/native/glue/com_jme3_bullet_MultiBodySpace.cpp b/src/main/native/glue/com_jme3_bullet_MultiBodySpace.cpp
+index 51660e0..586b170 100644
+--- a/src/main/native/glue/com_jme3_bullet_MultiBodySpace.cpp
++++ b/src/main/native/glue/com_jme3_bullet_MultiBodySpace.cpp
+@@ -1,3 +1,4 @@
++#include "owner_removal.h"
+ /*
+  * Copyright (c) 2020-2024 jMonkeyEngine
+  * All rights reserved.
+@@ -67,6 +68,11 @@ JNIEXPORT void JNICALL Java_com_jme3_bullet_MultiBodySpace_addMultiBody
+     ASSERT_CHK(pEnv, pUser->m_jmeSpace == NULL,);
+     pUser->m_jmeSpace = pSpace;
+ 
++    /* Install the authored poses before Bullet creates broadphase proxies. */
++    btAlignedObjectArray<btQuaternion> worldToLocal;
++    btAlignedObjectArray<btVector3> worldOrigins;
++    pMultiBody->forwardKinematics(worldToLocal, worldOrigins);
++    pMultiBody->updateCollisionObjectWorldTransforms(worldToLocal, worldOrigins);
+     pWorld->addMultiBody(pMultiBody);
+     /*
+      * If there's a base collider, add it to the world.
+@@ -211,6 +217,7 @@ JNIEXPORT void JNICALL Java_com_jme3_bullet_MultiBodySpace_removeMultiBody
+     jmeUserPointer pUser = (jmeUserPointer) pMultiBody->getUserPointer();
+     NULL_CHK(pEnv, pUser, "The user object does not exist.",)
+     ASSERT_CHK(pEnv, pUser->m_jmeSpace == pSpace,);
++    articulation::OwnerRemoval retirement(pEnv, spaceId, multiBodyId);
+     pUser->m_jmeSpace = NULL;
+ 
+     pWorld->removeMultiBody(pMultiBody);
+diff --git a/src/main/native/glue/com_jme3_bullet_PhysicsSpace.cpp b/src/main/native/glue/com_jme3_bullet_PhysicsSpace.cpp
+index 65d17e6..4849b8f 100644
+--- a/src/main/native/glue/com_jme3_bullet_PhysicsSpace.cpp
++++ b/src/main/native/glue/com_jme3_bullet_PhysicsSpace.cpp
+@@ -1,3 +1,4 @@
++#include "owner_removal.h"
+ /*
+  * Copyright (c) 2009-2012 jMonkeyEngine
+  * All rights reserved.
+@@ -427,6 +428,7 @@ JNIEXPORT void JNICALL Java_com_jme3_bullet_PhysicsSpace_removeRigidBody
+     jmeUserPointer const pUser = (jmeUserPointer) pBody->getUserPointer();
+     NULL_CHK(pEnv, pUser, "The user object does not exist.",)
+     ASSERT_CHK(pEnv, pUser->m_jmeSpace == pSpace,);
++    articulation::OwnerRemoval retirement(pEnv, spaceId, rigidBodyId);
+     pUser->m_jmeSpace = NULL;
+ 
+     pWorld->removeRigidBody(pBody);

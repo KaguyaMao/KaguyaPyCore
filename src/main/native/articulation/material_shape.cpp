@@ -39,7 +39,8 @@ MaterialShape& installedMaterial(btMultiBodyDynamicsWorld& world, jlong body, jl
 }
 
 jlong createSpan(JNIEnv* env, jlong spaceId, jlong bodyId, jint a, jint b, jint director,
-                 jdoubleArray input, std::optional<material_surface::AdjacentSpan> adjacent) {
+                 jdoubleArray input, std::optional<material_surface::AdjacentSpan> adjacent,
+                 std::optional<material_surface::CreaseCoordinates> crease = std::nullopt) {
     try {
         auto& world = owner(env, spaceId);
         auto& carrier = admitted(world, bodyId);
@@ -58,7 +59,7 @@ jlong createSpan(JNIEnv* env, jlong spaceId, jlong bodyId, jint a, jint b, jint 
         }
         auto shape = std::make_unique<MaterialShape>(carrier, material_surface::OwnerPoint{a, {v[0], v[1], v[2]}},
             material_surface::OwnerPoint{b, {v[3], v[4], v[5]}}, director, btVector3(v[6], v[7], v[8]),
-            v[9], v[10], adjacent);
+            v[9], v[10], adjacent, crease);
         shape->spanHull().refresh(world);
         return reinterpret_cast<jlong>(shape.release());
     } catch (const std::exception& error) {
@@ -80,6 +81,94 @@ Java_cn_solarmoon_spark_1core_physics_articulation_MaterialSpanShape_createFoldS
     jint neighbor, jdouble x, jdouble y, jdouble z, jboolean atStart, jint peerLink) {
     material_surface::AdjacentSpan adjacent{{neighbor, {x, y, z}}, atStart != 0, peerLink};
     return createSpan(env, spaceId, bodyId, a, b, director, input, adjacent);
+}
+
+// One span of a pair whose crease is interpolated between the pair's outer points.
+extern "C" JNIEXPORT jlong JNICALL
+Java_cn_solarmoon_spark_1core_physics_articulation_MaterialSpanShape_createCreaseSpan(
+    JNIEnv* env, jclass, jlong spaceId, jlong bodyId, jint a, jint b, jint director, jdoubleArray input,
+    jint neighbor, jdouble x, jdouble y, jdouble z, jboolean atStart, jint peerLink, jdouble fraction, jdouble height) {
+    material_surface::AdjacentSpan adjacent{{neighbor, {x, y, z}}, atStart != 0, peerLink};
+    return createSpan(env, spaceId, bodyId, a, b, director, input, adjacent,
+                      material_surface::CreaseCoordinates{fraction, height});
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_cn_solarmoon_spark_1core_physics_articulation_MaterialSpanShape_configureContactMotion(
+    JNIEnv* env, jclass, jlong spaceId, jlong carrierId, jlong shapeId,
+    jlong peerCarrierId, jlong peerShapeId, jboolean enabled, jdouble x, jdouble y, jdouble z, jdouble frictionLimit) {
+    try {
+        auto& world = owner(env, spaceId);
+        auto& span = installedMaterial(world, carrierId, shapeId);
+        auto* peer = peerCarrierId ? &installedMaterial(world, peerCarrierId, peerShapeId) : nullptr;
+        std::optional<material_surface::ContactMotion> motion;
+        if (enabled) {
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+                !std::isfinite(frictionLimit) || frictionLimit < 0) {
+                throw std::invalid_argument("Expected a finite tangential target and nonnegative friction limit");
+            }
+            motion = material_surface::ContactMotion{btVector3(x, y, z), frictionLimit};
+        }
+        span.setContactMotion(motion);
+        if (peer) {
+            peer->setContactMotion(motion);
+        }
+    } catch (const std::exception& error) {
+        fail(env, error);
+    }
+}
+
+// Move an interpolated crease between steps: both spans take the same coordinates and
+// their installed hulls are refreshed together, independently of listener order.
+extern "C" JNIEXPORT void JNICALL
+Java_cn_solarmoon_spark_1core_physics_articulation_MaterialSpanShape_setPairCrease(
+    JNIEnv* env, jclass, jlong spaceId, jlong carrierA, jlong shapeA, jlong carrierB, jlong shapeB,
+    jdouble fraction, jdouble height) {
+    try {
+        auto& world = owner(env, spaceId);
+        auto& a = installedMaterial(world, carrierA, shapeA);
+        auto& b = installedMaterial(world, carrierB, shapeB);
+        if (!a.hasInterpolatedCrease() || !b.hasInterpolatedCrease()) {
+            throw std::logic_error("Expected a fold pair with an interpolated crease");
+        }
+        const material_surface::CreaseCoordinates coordinates{fraction, height};
+        material_surface::validateCrease(coordinates);
+        const auto previousA = *a.creaseCoordinates();
+        const auto previousB = *b.creaseCoordinates();
+        try {
+            a.setCrease(coordinates);
+            b.setCrease(coordinates);
+            // The hull transaction checks both frames and their witnesses before committing.
+            a.spanHull().refreshPair(world, b.spanHull());
+        } catch (...) {
+            a.setCrease(previousA);
+            b.setCrease(previousB);
+            throw;
+        }
+    } catch (const std::domain_error& error) {
+        auto type = env->FindClass(
+            "cn/solarmoon/spark_core/physics/articulation/MaterialSpanShape$FoldPair$CreaseRejectedException");
+        if (type) {
+            env->ThrowNew(type, error.what());
+        }
+    } catch (const std::exception& error) {
+        fail(env, error);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_cn_solarmoon_spark_1core_physics_articulation_MaterialSpanShape_readCreasePoint(
+    JNIEnv* env, jclass, jlong spaceId, jlong bodyId, jlong shapeId, jdoubleArray output) {
+    try {
+        auto& world = owner(env, spaceId);
+        auto& material = installedMaterial(world, bodyId, shapeId);
+        if (!output || env->GetArrayLength(output) != 3) throw std::invalid_argument("Expected three output values");
+        const auto point = material.creasePoint(*admitted(world, bodyId).m_multiBody);
+        const jdouble values[3] = {double(point.x()), double(point.y()), double(point.z())};
+        env->SetDoubleArrayRegion(output, 0, 3, values);
+    } catch (const std::exception& error) {
+        fail(env, error);
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL

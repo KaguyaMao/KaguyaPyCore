@@ -5,6 +5,15 @@
 
 ## 1. 目标
 
+双精度多体查询在物理线程返回独立数值，包含已安装材料凸体的只读距离。
+渲染从已发布的快照读取状态。[多体 API](ARTICULATION_API.md)
+
+`ResolvedContact` 的两侧见证属于事件携带的 `SubstepStamp`。 [接触合同](SOLVER_CONTRACT.md#contact-solver)
+
+可选双精度 Level 的 `BodyFrame` 从已提交状态采集位置、线速度和角速度。每棵树一次
+读取各质心的世界速度，帧按碰撞体绑定对应连杆。旋转四标量及用于地形激活的 AABB
+沿用帧现有表示。[验证](TESTING.md#真实-level-的带载移除重建与快照精度)
+
 为下游提供通用物理快照插值，使客户端能在两个权威物理帧之间平滑渲染，而不访问 Bullet
 native 对象，也不修改物理状态。
 
@@ -28,6 +37,9 @@ src/main/kotlin/cn/solarmoon/spark_core/physics/interpolation/PhysicsStateInterp
 | `ratio(previousNanos, currentNanos, renderNanos)` | 渲染比例；退化输入返回 1 |
 
 ## 3. 规则
+
+1.4.8 新增的 `SubstepStamp` 为诊断值，其模拟时间用于关联 native solve；不使用接触
+回调到达的墙钟时间推进播放。客户端 tick 播放、缓冲和整车装配同步仍由下游负责。
 
 - 只消费不可变快照。
 - 不持有 native 指针。
@@ -63,6 +75,10 @@ AABB 插值只对同一 body 有效；形状改变时调用方应视为拓扑变
 `TrackRunSnapshot.physicsFrame` 与 `PhysicsFrameSnapshot.tick` 来自同一个
 `PhysicsLevel.tickCount`，因此车体帧和运行段帧可以按帧号对齐。下游不得把 tick 末帧的
 车体状态与中间子步的履带状态混合而不检查帧号。
+
+1.4.4 的细分 update 共用同一 60 Hz 基础帧号；TrackRun `revision` 仍逐 publication 递增。
+同一 `physicsFrame` 不代表同一个原生 update。帧末车体快照对齐该基础步最后一次运行段发布，
+不按 tick 丢弃同 tick 的后续 publication。见 `SOLVER_CONTRACT.md`。
 
 ## 4. 测试
 

@@ -1,10 +1,57 @@
 #pragma once
 
+#include "BulletDynamics/ConstraintSolver/btGeneric6DofSpring2Constraint.h"
 #include "finite_capture.h"
 #include "implicit_spring.h"
+#include "swept_prismatic_limit.h"
 #include <memory>
+#include <optional>
 
 namespace material_surface {
+
+struct RigidJointResult {
+    btTypedConstraint& joint;
+    btScalar impulse;
+    bool enabled;
+    std::optional<btJointFeedback> feedback;
+
+    void install() const {
+        joint.internalSetAppliedImpulse(impulse);
+        joint.setEnabled(enabled);
+        if (feedback) {
+            *joint.getJointFeedback() = *feedback;
+        }
+    }
+};
+
+// Use Bullet's original row assembly with detached bodies. Copy the motor
+// parameters and the per-axis flags that select explicit ERP/CFM overrides.
+class PhaseRigidJoint final : public btGeneric6DofSpring2Constraint {
+    btGeneric6DofSpring2Constraint& source;
+    btJointFeedback feedback;
+
+public:
+    PhaseRigidJoint(btGeneric6DofSpring2Constraint& original, btRigidBody& a, btRigidBody& b)
+        : btGeneric6DofSpring2Constraint(a, b, original.getFrameOffsetA(), original.getFrameOffsetB(),
+                                       original.getRotationOrder()), source(original) {
+        *getTranslationalLimitMotor() = *source.getTranslationalLimitMotor();
+        for (int axis = 0; axis < 3; ++axis) {
+            *getRotationalLimitMotor(axis) = *source.getRotationalLimitMotor(axis);
+        }
+        m_flags = source.*(&PhaseRigidJoint::m_flags);
+        setBreakingImpulseThreshold(source.getBreakingImpulseThreshold());
+        setOverrideNumSolverIterations(source.getOverrideNumSolverIterations());
+        if (const auto* originalFeedback = source.getJointFeedback()) {
+            feedback = *originalFeedback;
+            setJointFeedback(&feedback);
+        }
+    }
+
+    RigidJointResult result() {
+        return {source, internalGetAppliedImpulse(), isEnabled(),
+                getJointFeedback() ? std::optional(feedback) : std::nullopt};
+    }
+};
 
 inline std::unique_ptr<btMultiBodyConstraint> copyPhaseConstraint(btMultiBodyConstraint& original,
                                                                  btMultiBody& a, btMultiBody* b,
@@ -35,6 +82,11 @@ inline std::unique_ptr<btMultiBodyConstraint> copyPhaseConstraint(btMultiBodyCon
         copy->damping = spring->damping;
         copy->maxForce = spring->maxForce;
         copy->restPosition = spring->restPosition;
+        copy->finalizeMultiDof();
+        result = std::move(copy);
+    } else if (const auto* stop = dynamic_cast<const SweptPrismaticLimit*>(&original)) {
+        auto copy = std::make_unique<SweptPrismaticLimit>(&a, stop->getLinkA(),
+                                                          stop->getLowerBound(), stop->getUpperBound());
         copy->finalizeMultiDof();
         result = std::move(copy);
     } else {

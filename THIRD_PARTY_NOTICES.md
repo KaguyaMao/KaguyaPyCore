@@ -4,6 +4,13 @@ The distributable Spark Core JAR embeds the Java wrapper and native binaries
 from Libbulletjme 23.2.0. Kotlin for Forge is a required external mod and is not
 embedded.
 
+Optional `-articulation` builds additionally include double-precision native
+binaries compiled from pinned Libbulletjme 23.2.0 (commit
+`f06cb29c87745558de04482e716a4aff7238807d`) with explicitly marked external
+patches in `patches/libbulletjme/` plus KaguyaPyCore C++ extensions under
+`src/main/native/articulation/`. Upstream source files are not modified in
+place, and altered binaries are clearly separated under `natives/articulation/`.
+
 ## Libbulletjme / jMonkeyEngine classes
 
 Copyright (c) 2009-2024 jMonkeyEngine contributors. All rights reserved.

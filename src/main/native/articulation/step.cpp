@@ -6,8 +6,10 @@
 #include "finite_capture.h"
 
 #include "contact_step.h"
+#ifdef ARTICULATION_LEGACY_D7
 #include "material_impulse_history.h"
 #include "material_world_step.h"
+#endif
 
 namespace {
 btMultiBodyDynamicsWorld& checkedWorld(JNIEnv* env, jlong spaceId) {
@@ -41,7 +43,9 @@ public:
     SuppressRepeatedPreTick& operator=(const SuppressRepeatedPreTick&) = delete;
 };
 
-void step(JNIEnv* env, btMultiBodyDynamicsWorld& world, jint flags) {
+constexpr btScalar legacyStepSeconds = btScalar(1) / 60;
+
+void step(JNIEnv* env, btMultiBodyDynamicsWorld& world, jint flags, btScalar dt) {
     auto& info = world.getSolverInfo();
     auto* callbacks = world.m_callbacks;
     callbacks->m_contactConceivedCallback = flags & com_jme3_bullet_StepFlag_contactConceived ?
@@ -53,15 +57,15 @@ void step(JNIEnv* env, btMultiBodyDynamicsWorld& world, jint flags) {
     callbacks->m_contactEndedCallback = flags & com_jme3_bullet_StepFlag_contactEnded ?
         &jmePhysicsSpace::contactEndedCallback : nullptr;
     info.m_numIterations = 20;
-    constexpr btScalar dt = btScalar(1) / 60;
-    // Run the authored forces and geometry updates before making snapshots
-    // for the trial. The live integration below dispatches only the post-tick.
+    // Run the authored forces and geometry updates before stepping the solver.
+    // The live integration below dispatches only the post-tick.
     jmePhysicsSpace::preTickCallback(&world, dt);
     if (env->ExceptionCheck()) {
         return;
     }
     info.m_numIterations = 20;
-    for (int i = 0; i < world.getNumMultiBodyConstraints(); ++i) {
+    const int constraintCount = world.getNumMultiBodyConstraints();
+    for (int i = 0; i < constraintCount; ++i) {
         if (auto* capture = dynamic_cast<FiniteCapture*>(world.getMultiBodyConstraint(i))) {
             capture->preflightTangent();
         }
@@ -69,9 +73,26 @@ void step(JNIEnv* env, btMultiBodyDynamicsWorld& world, jint flags) {
     const SuppressRepeatedPreTick suppress(world);
     // The caller owns the fixed-step clock. maxSubSteps=0 integrates exactly
     // this interval once, independently of any accumulator in the world.
+#ifdef ARTICULATION_LEGACY_D7
     material_surface::stepMaterialWorld(world, dt, [&] { return articulation::stepWithCoupledTravel(world, dt); });
+#else
+    // Stage N6: retired D7 material-surface world scan removed; step directly into
+    // Featherstone (with optional coupled-travel fast check).
+    articulation::stepWithCoupledTravel(world, dt);
+#endif
 }
 
+void advanceWorld(JNIEnv* env, jlong spaceId, jint flags, btScalar dt) {
+    try {
+        step(env, checkedWorld(env, spaceId), flags, dt);
+    } catch (const std::exception& error) {
+        if (!env->ExceptionCheck()) {
+            env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), error.what());
+        }
+    }
+}
+
+#ifdef ARTICULATION_LEGACY_D7
 // Carrier, three material coordinates, then the two witness points and the
 // two world impulse vectors. The Java result owns all values after return.
 jdoubleArray pack(JNIEnv* env, const std::vector<material_surface::MaterialImpulse>& samples) {
@@ -163,11 +184,13 @@ jobject packPhaseContacts(JNIEnv* env, const material_surface::InstalledPhaseCon
     auto init = env->GetMethodID(type, "<init>", "([J[D[J)V");
     return init ? env->NewObject(type, init, ids, samples, coveredIds) : nullptr;
 }
+#endif
 } // namespace
 
 extern "C" JNIEXPORT jobject JNICALL
 Java_cn_solarmoon_spark_1core_physics_level_WorldContactEventsKt_readPhaseContacts(
     JNIEnv* env, jclass, jlong spaceId) {
+#ifdef ARTICULATION_LEGACY_D7
     try {
         auto& world = checkedWorld(env, spaceId);
         const auto* publication = material_surface::InstalledPhaseContacts::find(world);
@@ -178,6 +201,11 @@ Java_cn_solarmoon_spark_1core_physics_level_WorldContactEventsKt_readPhaseContac
         }
         return nullptr;
     }
+#else
+    (void)env;
+    (void)spaceId;
+    return nullptr;
+#endif
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -195,13 +223,13 @@ Java_cn_solarmoon_spark_1core_physics_articulation_MultiBodySteps_validateWorld(
 extern "C" JNIEXPORT void JNICALL
 Java_cn_solarmoon_spark_1core_physics_articulation_MultiBodySteps_advance(
     JNIEnv* env, jclass, jlong spaceId, jint flags) {
-    try {
-        step(env, checkedWorld(env, spaceId), flags);
-    } catch (const std::exception& error) {
-        if (!env->ExceptionCheck()) {
-            env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), error.what());
-        }
-    }
+    advanceWorld(env, spaceId, flags, legacyStepSeconds);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_cn_solarmoon_spark_1core_physics_articulation_MultiBodySteps_advanceFixed(
+    JNIEnv* env, jclass, jlong spaceId, jint flags, jdouble stepSeconds) {
+    advanceWorld(env, spaceId, flags, stepSeconds);
 }
 
 extern "C" JNIEXPORT jdoubleArray JNICALL
@@ -214,12 +242,17 @@ Java_cn_solarmoon_spark_1core_physics_articulation_MultiBodySteps_advanceObserve
             if (reinterpret_cast<jlong>(tree) != treeId) {
                 continue;
             }
+#ifdef ARTICULATION_LEGACY_D7
             std::vector<material_surface::MaterialImpulse> samples;
             {
                 material_surface::MaterialImpulseHistory history(*tree, samples);
-                step(env, world, flags);
+                step(env, world, flags, legacyStepSeconds);
             }
             return env->ExceptionCheck() ? nullptr : pack(env, samples);
+#else
+            step(env, world, flags, legacyStepSeconds);
+            return env->ExceptionCheck() ? nullptr : env->NewDoubleArray(0);
+#endif
         }
         throw std::logic_error("Observed material tree is outside the world");
     } catch (const std::exception& error) {

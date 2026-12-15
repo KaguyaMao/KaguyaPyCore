@@ -3,16 +3,21 @@
 #include "btBulletDynamicsCommon.h"
 #include "BulletDynamics/Featherstone/btMultiBodyConstraintSolver.h"
 #include "coupled_contact_solver.h"
+#include "contact_step.h"
 #include "deforming_ridge_step.h"
 #include "flat_fold_impact.h"
 #include "flat_fold_pair_impact.h"
 #include "inertia_snapshot.h"
 #include "material_impulse_history.h"
 #include "material_island_step.h"
+#include "material_box_face_contacts.h"
+#include "material_contact_prediction.h"
+#include "material_witness_normalization.h"
 #include "material_span_hull.h"
 #include "phase_constraint_copy.h"
 #include "rotating_fold_impact.h"
 #include "translation_fold_step.h"
+#include <cstdlib>
 #include <numeric>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,6 +39,8 @@ class FoldPairStep final : private btActionInterface {
     SpanHull::TransferredSupports phaseSupports;
     std::vector<btMultiBodyConstraint*> constraints;
     std::vector<std::vector<btScalar>> constraintImpulses;
+    std::vector<btTypedConstraint*> rigidJoints;
+    std::vector<RigidJointResult> rigidJointResults;
     std::vector<MaterialTreeLoad> loads;
     TrialRigidResponses rigidResponses;
     RigidPhaseMotions rigidMotions;
@@ -45,7 +52,16 @@ class FoldPairStep final : private btActionInterface {
     };
     std::vector<CachedPoint> solvedWitnesses;
     std::vector<InstalledPhaseContacts::View> phaseContacts;
+    // Solved contacts of pairs that carry a loaded predicted point, published through the phase
+    // channel after the private trial (decision D8-A); one vector per trial tree.
+    std::vector<std::vector<MaterialImpulse>> predictedPublications;
     InstalledPhaseContacts installedContacts;
+    std::vector<std::pair<SweptPrismaticLimit*, SweptPrismaticLimit::StepState>> travelResults;
+    bool hasTravelStop = false;
+    bool hasStandaloneSpan = false;
+    // An interpolated crease has no owner link; the continuous phase steps assume one.
+    bool hasInterpolatedCrease = false;
+    bool hasContactMotion = false;
     bool shapesInstalled = false;
 
     FoldPairStep(btMultiBodyDynamicsWorld& world, btMultiBody& tree) : world(world), tree(tree) {}
@@ -70,7 +86,7 @@ class FoldPairStep final : private btActionInterface {
         return false;
     }
 
-    bool collectFoldPairs() {
+    bool collectSpans() {
         std::unordered_set<const btMultiBodyLinkCollider*> materialCarriers;
         for (int i = 0; i < world.getNumCollisionObjects(); ++i) {
             auto* object = world.getCollisionObjectArray()[i];
@@ -110,10 +126,20 @@ class FoldPairStep final : private btActionInterface {
                 }
             }
         }
+        bool hasFoldPair = false;
         for (const auto* carrier : carriers) {
-            const auto& owner = *carrier->m_multiBody;
-            const auto* map = ContactCollider::lookup(*carrier->m_multiBody, carrier->m_link);
-            const auto neighbor = map ? map->neighborLink() : -2;
+            auto& owner = *carrier->m_multiBody;
+            const auto* map = ContactCollider::lookup(owner, carrier->m_link);
+            if (!map) {
+                return false;
+            }
+            hasContactMotion |= map->contactMotion().has_value();
+            const auto neighbor = map->neighborLink();
+            if (neighbor == -2) {
+                hasStandaloneSpan = true;
+                continue;
+            }
+            hasInterpolatedCrease |= map->hasInterpolatedCrease();
             if (neighbor < -1 || neighbor == carrier->m_link) {
                 return false;
             }
@@ -125,8 +151,9 @@ class FoldPairStep final : private btActionInterface {
             if (!peer || peer->neighborLink() != carrier->m_link) {
                 return false;
             }
+            hasFoldPair = true;
         }
-        return !carriers.empty();
+        return hasFoldPair;
     }
 
     bool collectParticipants() {
@@ -154,7 +181,9 @@ class FoldPairStep final : private btActionInterface {
         for (int i = 0; i < world.getNumMultiBodyConstraints(); ++i) {
             auto* constraint = world.getMultiBodyConstraint(i);
             const auto* capture = dynamic_cast<const FiniteCapture*>(constraint);
-            if (!capture && !dynamic_cast<const ImplicitSpring*>(constraint)) {
+            const auto* stop = dynamic_cast<const SweptPrismaticLimit*>(constraint);
+            hasTravelStop |= stop != nullptr;
+            if (!capture && !stop && !dynamic_cast<const ImplicitSpring*>(constraint)) {
                 return false;
             }
             if (capture && !constraint->getMultiBodyB()) {
@@ -169,6 +198,57 @@ class FoldPairStep final : private btActionInterface {
                 }
             }
             constraints.push_back(constraint);
+        }
+        return collectRigidJoints();
+    }
+
+    bool collectRigidJoints() {
+        if (world.getNumConstraints() == 0) {
+            return true;
+        }
+        std::unordered_multimap<const btRigidBody*, btTypedConstraint*> incident;
+        std::vector<const btRigidBody*> connectedBodies;
+        for (int i = 0; i < world.getNumConstraints(); ++i) {
+            auto* joint = world.getConstraint(i);
+            if (!joint->isEnabled()) {
+                continue;
+            }
+            for (const auto* body : {&joint->getRigidBodyA(), &joint->getRigidBodyB()}) {
+                if (!body->isStaticObject()) {
+                    incident.emplace(body, joint);
+                    if (!independentRigidBodies.count(body)) {
+                        connectedBodies.push_back(body);
+                    }
+                }
+            }
+        }
+        // A stationary support cannot transmit a change in velocity between
+        // its attached bodies. Follow all joints through moving bodies.
+        std::unordered_set<btTypedConstraint*> connected;
+        for (size_t i = 0; i < connectedBodies.size(); ++i) {
+            const auto [begin, end] = incident.equal_range(connectedBodies[i]);
+            for (auto it = begin; it != end; ++it) {
+                auto* joint = it->second;
+                if (connected.insert(joint).second) {
+                    for (const auto* body : {&joint->getRigidBodyA(), &joint->getRigidBodyB()}) {
+                        if (independentRigidBodies.erase(body)) {
+                            connectedBodies.push_back(body);
+                        }
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < world.getNumConstraints(); ++i) {
+            auto* joint = world.getConstraint(i);
+            if (!connected.count(joint)) {
+                continue;
+            }
+            if (!dynamic_cast<btGeneric6DofSpring2Constraint*>(joint) ||
+                !joint->getRigidBodyA().getBroadphaseHandle() || !joint->getRigidBodyB().getBroadphaseHandle() ||
+                joint->getOverrideNumSolverIterations() > world.getSolverInfo().m_numIterations) {
+                return false;
+            }
+            rigidJoints.push_back(joint);
         }
         return true;
     }
@@ -330,6 +410,63 @@ class FoldPairStep final : private btActionInterface {
         return point;
     }
 
+    // A live manifold without a staged counterpart may be skipped only when it is a retained positive-gap
+    // cache that the live world's own next collision would retire as well. For a material carrier, a
+    // btCompoundShape built without a child tree (MaterialShape), the staged world's fresh collision of the
+    // same pair finds no manifold exactly when the live world's full collision clears the old points
+    // (a child tree can retain different points). The pair
+    // must exist in the staged broadphase with an algorithm (so the fresh collision really ran), and every
+    // live point must be ordinary and apart (positive gap). A stored impulse is last step's history, not a
+    // constraint at this pose; if the span approaches the box again within the step, the trial's own
+    // prediction gives that pair positive-gap rows, since the staged world holds no ordinary manifold for it.
+    // `live` holds the public manifolds; a point's gap is read through the exact box-face rule without
+    // changing the public point.
+    static bool retiredByColdCollision(const btPersistentManifold& original, btMultiBodyDynamicsWorld& staged,
+                                       btDispatcher& live) {
+        const btCollisionObject* copies[2] = {nullptr, nullptr};
+        const auto& objects = staged.getCollisionObjectArray();
+        for (int index = 0; index < objects.size(); ++index) {
+            const auto* source = sourceObject(objects[index]);
+            if (source == original.getBody0()) {
+                copies[0] = objects[index];
+            }
+            if (source == original.getBody1()) {
+                copies[1] = objects[index];
+            }
+        }
+        if (!copies[0] || !copies[1]) {
+            return false;
+        }
+        const auto* pair = staged.getPairCache()->findPair(
+            const_cast<btBroadphaseProxy*>(copies[0]->getBroadphaseHandle()),
+            const_cast<btBroadphaseProxy*>(copies[1]->getBroadphaseHandle()));
+        if (!pair || !pair->m_algorithm) {
+            return false;
+        }
+        bool materialCompound = false;
+        for (const auto* object : {original.getBody0(), original.getBody1()}) {
+            const auto* compound = dynamic_cast<const btCompoundShape*>(object->getCollisionShape());
+            if (compound && btMultiBodyLinkCollider::upcast(object)) {
+                if (compound->getDynamicAabbTree()) {
+                    return false;
+                }
+                materialCompound = true;
+            }
+        }
+        if (!materialCompound) {
+            return false;
+        }
+        for (int point = 0; point < original.getNumContacts(); ++point) {
+            const auto& contact = original.getContactPoint(point);
+            const auto gap = articulation::effectiveDistance(live.getInternalManifoldPointer(), live.getNumManifolds(),
+                                                             original, point);
+            if ((contact.m_contactPointFlags & BT_CONTACT_FLAG_PREDICTIVE) != 0 || !(gap > 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool seedManifolds(btMultiBodyDynamicsWorld& staged) const {
         const auto* source = static_cast<const btCollisionDispatcher*>(world.getDispatcher());
         if (source->getNumManifolds() == 0) {
@@ -365,6 +502,11 @@ class FoldPairStep final : private btActionInterface {
                 }
             }
             if (!match) {
+                if (retiredByColdCollision(*original, staged, *world.getDispatcher())) {
+                    // The live point would be dropped by the live world's next full collision too; the trial
+                    // proceeds without it instead of falling back to an ordinary step.
+                    continue;
+                }
                 return false;
             }
             match->setContactBreakingThreshold(original->getContactBreakingThreshold());
@@ -532,7 +674,39 @@ class FoldPairStep final : private btActionInterface {
     }
 
     class TrialSolver final : public CoupledContactSolver {
+        const bool mixedSpans;
+        const bool hasTravel;
+
+        static bool hasMixedSpans(btCollisionObject** bodies, int count) {
+            bool standalone = false;
+            bool paired = false;
+            for (int index = 0; index < count; ++index) {
+                const auto* collider = btMultiBodyLinkCollider::upcast(bodies[index]);
+                if (!collider) {
+                    continue;
+                }
+                const auto* map = ContactCollider::lookup(*collider->m_multiBody, collider->m_link);
+                if (!map) {
+                    continue;
+                }
+                standalone |= map->neighborLink() == -2;
+                paired |= map->neighborLink() >= -1;
+            }
+            return standalone && paired;
+        }
+
     public:
+        static CoupledSolverOptions diagnosticOptions() {
+            CoupledSolverOptions options;
+            options.finalMatrixPath = std::getenv("SPARK_ARTICULATION_FAILED_CONTACT_MATRIX");
+            return options;
+        }
+
+        TrialSolver(bool mixedSpans, bool hasTravel, bool interpolatedCrease = false)
+            : CoupledContactSolver(diagnosticOptions()), mixedSpans(mixedSpans), hasTravel(hasTravel) {
+            useInteriorContact(interpolatedCrease);
+        }
+
         void solveMultiBodyGroup(btCollisionObject** bodies, int count, btPersistentManifold** manifolds,
                 int manifoldCount, btTypedConstraint** constraints, int constraintCount,
                 btMultiBodyConstraint** multibodyConstraints, int multibodyCount,
@@ -543,22 +717,220 @@ class FoldPairStep final : private btActionInterface {
             for (int index = 0; index < multibodyCount && !hasSpring; ++index) {
                 hasSpring = dynamic_cast<ImplicitSpring*>(multibodyConstraints[index]) != nullptr;
             }
-            enabled = hasSpring;
-            stickingFriction = hasSpring;
-            boundedRows = hasSpring ? BoundedRows::SuspensionContact : BoundedRows::None;
+            bool hasMaterial = multibodyCount != 0;
+            for (int index = 0; index < count && !hasMaterial && constraintCount; ++index) {
+                hasMaterial = btMultiBodyLinkCollider::upcast(bodies[index]) != nullptr;
+            }
+
+            // Internal-face contacts must not mark an island as contacted (decision D8).
+            articulation::removeInternalFaceContacts(manifolds, manifoldCount);
+            const auto stops = hasTravel ? articulation::contactedTravelStops(
+                    manifolds, manifoldCount, multibodyConstraints, multibodyCount)
+                    : std::vector<SweptPrismaticLimit*>{};
+            for (auto* stop : stops) {
+                stop->useCoupledInterval(true);
+            }
+            const bool sharedSolve = hasSpring || !stops.empty() || (constraintCount && hasMaterial);
+            enabled = sharedSolve;
+            stickingFriction = sharedSolve;
+            if (sharedSolve) {
+                // The mixed topology has several witnesses on the same planar
+                // material coordinates. Their contact equations can share a null
+                // direction even when each Coulomb disk has rank one.
+                boundedRows = mixedSpans && hasMixedSpans(bodies, count) ?
+                        BoundedRows::MixedMaterialContact : BoundedRows::SuspensionContact;
+            }
             CoupledContactSolver::solveMultiBodyGroup(bodies, count, manifolds, manifoldCount, constraints,
                     constraintCount, multibodyConstraints, multibodyCount, info, debug, dispatcher);
+            for (auto* stop : stops) {
+                stop->useCoupledInterval(false);
+            }
             enabled = false;
             stickingFriction = false;
             boundedRows = BoundedRows::None;
         }
     };
 
+    class TrialWorld final : public btMultiBodyDynamicsWorld {
+        const std::vector<std::unique_ptr<btMultiBody>>& trials;
+        std::vector<MaterialTreeLoad>& loads;
+        const bool recordTransport;
+        const bool predictMaterial;
+        btScalar predictionSeconds = 0;
+
+    protected:
+        void createPredictiveContacts(btScalar seconds) override {
+            btMultiBodyDynamicsWorld::createPredictiveContacts(seconds);
+            predictionSeconds = predictMaterial ? seconds : 0;
+        }
+
+        void integrateTransforms(btScalar dt) override {
+            // Capture the same velocity that Bullet uses to integrate each trial,
+            // including the position-only correction of a swept stop.
+            if (recordTransport) {
+                for (size_t i = 0; i < trials.size(); ++i) {
+                    const auto* velocity = trials[i]->getVelocityVector();
+                    const auto* split = trials[i]->getSplitVelocityVector();
+                    auto& load = loads[i];
+                    for (size_t dof = 0; dof < load.transportRate.size(); ++dof) {
+                        load.transportRate[dof] = velocity[dof] + split[dof];
+                    }
+                    load.transportsBase = true;
+                }
+            }
+            btMultiBodyDynamicsWorld::integrateTransforms(dt);
+        }
+
+    public:
+        TrialWorld(btDispatcher& dispatcher, btBroadphaseInterface& broadphase, TrialSolver& solver,
+                   btCollisionConfiguration& configuration, const std::vector<std::unique_ptr<btMultiBody>>& trials,
+                   std::vector<MaterialTreeLoad>& loads, bool recordTransport, bool predictMaterial)
+            : btMultiBodyDynamicsWorld(&dispatcher, &broadphase, &solver, &configuration),
+              trials(trials), loads(loads), recordTransport(recordTransport), predictMaterial(predictMaterial) {}
+
+        // Closing speeds of this trial's predicted points, read when the solved contacts are published.
+        std::vector<material_surface::PredictedClosing> closings;
+
+        const btAlignedObjectArray<btPersistentManifold*>& predictedManifolds() const {
+            return m_predictiveManifolds;
+        }
+
+        ~TrialWorld() override {
+            releasePredictiveContacts();
+        }
+
+        void performDiscreteCollisionDetection() override {
+            btMultiBodyDynamicsWorld::performDiscreteCollisionDetection();
+            // Normalize ordinary narrow-phase points in their generation frame before
+            // reading their distances or adding predicted contacts.
+            if (getDispatcher()->getNumManifolds() > 0) {
+                normalizeMaterialWitnesses(getDispatcher()->getInternalManifoldPointer(),
+                                           getDispatcher()->getNumManifolds(), /*rawBoxContacts=*/true);
+                // Then exact face normals for material points on static box faces, in
+                // these private points only, before friction clearing reads their distances and prediction
+                // checks existing contacts.
+                articulation::useExactBoxFaceNormals(getDispatcher()->getInternalManifoldPointer(),
+                                                     getDispatcher()->getNumManifolds());
+            }
+            if (predictionSeconds > 0) {
+                clearSeparatedMaterialFriction(*this);
+                predictMaterialBoxContacts(*this, predictionSeconds, m_predictiveManifolds, &closings);
+                predictionSeconds = 0;
+            }
+        }
+    };
+
+    // Publish the solved response of every pair that carries a loaded predicted point (decision D8-A).
+    // Java replaces a covered proxy pair's manifold contacts with the published set, so the whole pair is
+    // sent: its ordinary and predicted points with any impulse. Positions are those after the trial step;
+    // a predicted point's closing speed is its free closing speed, an ordinary point's is zero.
+    // `sources[i]` maps the solved manifold points of `trials[i]` to their records in `contactImpulses[i]`.
+    void publishPredictedPairs(TrialWorld& staged, const std::vector<std::unique_ptr<btMultiBody>>& trials,
+                               const std::vector<std::vector<MaterialImpulseSource>>& sources) {
+        predictedPublications.assign(trials.size(), {});
+        struct Pair {
+            const btCollisionObject* carrier;
+            const btCollisionObject* support;
+        };
+        std::vector<Pair> pairs;
+        const auto& predicted = staged.predictedManifolds();
+        for (int index = 0; index < predicted.size(); ++index) {
+            const auto* manifold = predicted[index];
+            for (int point = 0; point < manifold->getNumContacts(); ++point) {
+                if (manifold->getContactPoint(point).getAppliedImpulse() > 0) {
+                    // A pair with more than four predicted points owns several manifolds; list it once.
+                    const bool listed = std::any_of(pairs.begin(), pairs.end(), [&](const Pair& known) {
+                        return known.carrier == manifold->getBody0() && known.support == manifold->getBody1();
+                    });
+                    if (!listed) {
+                        pairs.push_back({manifold->getBody0(), manifold->getBody1()});
+                    }
+                    break;
+                }
+            }
+        }
+        if (pairs.empty()) {
+            return;
+        }
+        const auto closingOf = [&](const btPersistentManifold* manifold, const btManifoldPoint& contact) {
+            for (const auto& closing : staged.closings) {
+                if (closing.manifold == manifold && closing.localMaterial == contact.m_localPointA) {
+                    return closing.speed;
+                }
+            }
+            return btScalar(0);
+        };
+        auto* dispatcher = staged.getDispatcher();
+        std::vector<std::pair<const btCollisionObject*, const btCollisionObject*>> covered;
+        for (const auto& pair : pairs) {
+            const auto* carrier = btMultiBodyLinkCollider::upcast(pair.carrier);
+            const auto tree = std::find_if(trials.begin(), trials.end(), [&](const auto& trial) {
+                return carrier && trial.get() == carrier->m_multiBody;
+            });
+            if (tree == trials.end()) {
+                continue;
+            }
+            const auto owner = size_t(tree - trials.begin());
+            auto& samples = predictedPublications[owner];
+            auto* partner = sourceObject(pair.support);
+            // The installed end pose of the carrier's span (the trial tree after its step), in world coordinates.
+            const auto* map = ContactCollider::lookup(*carrier->m_multiBody, carrier->m_link);
+            const auto endFrame = map->frame(*carrier->m_multiBody, btTransform::getIdentity());
+            const auto solvedCoordinate = [&](const btManifoldPoint& contact) {
+                for (const auto& source : sources[owner]) {
+                    const auto& record = contactImpulses[owner][source.record];
+                    if (source.point == &contact && record.carrier == carrier->m_link) {
+                        return record.coordinate;
+                    }
+                }
+                throw std::logic_error("Predicted publication lacks the solved record of its witness");
+            };
+            for (int index = 0; index < dispatcher->getNumManifolds(); ++index) {
+                const auto* manifold = dispatcher->getManifoldByIndexInternal(index);
+                const bool first = manifold->getBody0() == pair.carrier && manifold->getBody1() == pair.support;
+                const bool second = manifold->getBody1() == pair.carrier && manifold->getBody0() == pair.support;
+                if (!first && !second) {
+                    continue;
+                }
+                for (int point = 0; point < manifold->getNumContacts(); ++point) {
+                    const auto& contact = manifold->getContactPoint(point);
+                    const auto friction = contact.m_lateralFrictionDir1 * contact.m_appliedImpulseLateral1 +
+                                          contact.m_lateralFrictionDir2 * contact.m_appliedImpulseLateral2;
+                    if (contact.getAppliedImpulse() == 0 && friction.isZero()) {
+                        continue;
+                    }
+                    // The material point is the solved material coordinate at the installed end pose
+                    //: the rigid carrier transform of its local point would
+                    // miss a span end that moves independently of the carrier. The support is a static box.
+                    const auto coordinate = solvedCoordinate(contact);
+                    const auto& otherLocal = first ? contact.m_localPointB : contact.m_localPointA;
+                    const auto normal = first ? contact.m_normalWorldOnB : -contact.m_normalWorldOnB;
+                    const auto materialPoint = endFrame.point(coordinate);
+                    samples.push_back({carrier->m_link, coordinate, materialPoint,
+                                       pair.support->getWorldTransform() * otherLocal, normal,
+                                       normal * contact.getAppliedImpulse(), first ? friction : -friction,
+                                       contact.getDistance(), contact.m_combinedFriction, partner,
+                                       closingOf(manifold, contact)});
+                }
+            }
+            covered.emplace_back(sourceObject(pair.carrier), partner);
+        }
+        for (size_t index = 0; index < predictedPublications.size(); ++index) {
+            if (!predictedPublications[index].empty()) {
+                phaseContacts.push_back({&loads[index].tree, &predictedPublications[index]});
+            }
+        }
+        for (const auto& [carrier, partner] : covered) {
+            installedContacts.cover(*carrier, {partner});
+        }
+    }
+
     bool prepareTrial(btScalar dt) {
         // Entry order matters to Bullet's cold contact generation. Keep the
         // source ordering and filters but give all proxies new identities.
         std::vector<std::unique_ptr<btMultiBody>> trials;
         std::vector<std::unique_ptr<btMultiBodyConstraint>> trialRows;
+        std::vector<std::unique_ptr<PhaseRigidJoint>> trialJoints;
         TrialObjects copies;
         btDefaultCollisionConfiguration configuration;
         btCollisionDispatcher dispatcher(&configuration);
@@ -567,8 +939,9 @@ class FoldPairStep final : private btActionInterface {
         TrialOverlapFilter overlap(*world.getPairCache());
         btDbvtBroadphase broadphase;
         broadphase.getOverlappingPairCache()->setOverlapFilterCallback(&overlap);
-        TrialSolver solver;
-        btMultiBodyDynamicsWorld staged(&dispatcher, &broadphase, &solver, &configuration);
+        TrialSolver solver(hasStandaloneSpan, hasTravelStop, hasInterpolatedCrease);
+        TrialWorld staged(dispatcher, broadphase, solver, configuration, trials, loads, hasTravelStop,
+                          hasInterpolatedCrease);
         staged.getDispatchInfo() = world.getDispatchInfo();
         staged.getDispatchInfo().m_debugDraw = nullptr;
         staged.getSolverInfo() = world.getSolverInfo();
@@ -618,6 +991,13 @@ class FoldPairStep final : private btActionInterface {
             copies.push_back(std::move(copy));
         }
         staged.forwardKinematics();
+        for (auto* joint : rigidJoints) {
+            auto* a = trialRigidBody(copies, &joint->getRigidBodyA());
+            auto* b = trialRigidBody(copies, &joint->getRigidBodyB());
+            auto copy = std::make_unique<PhaseRigidJoint>(static_cast<btGeneric6DofSpring2Constraint&>(*joint), *a, *b);
+            staged.addConstraint(copy.get());
+            trialJoints.push_back(std::move(copy));
+        }
         for (auto* constraint : constraints) {
             const auto* capture = dynamic_cast<const FiniteCapture*>(constraint);
             auto* anchor = capture ? trialRigidBody(copies, capture->rigidB()) : nullptr;
@@ -630,11 +1010,12 @@ class FoldPairStep final : private btActionInterface {
             return false;
         }
 
+        std::vector<std::vector<MaterialImpulseSource>> solvedSources(trials.size());
         {
             std::vector<MaterialImpulseHistory::Observation> observations;
             observations.reserve(trials.size());
             for (size_t i = 0; i < trials.size(); ++i) {
-                observations.push_back({trials[i].get(), &contactImpulses[i]});
+                observations.push_back({trials[i].get(), &contactImpulses[i], &solvedSources[i]});
             }
             TrialRowImpulses rows(trials, loads, rigidResponses);
             MaterialImpulseHistory observed(observations);
@@ -656,15 +1037,25 @@ class FoldPairStep final : private btActionInterface {
         if (!hasContacts && constraints.empty()) {
             return false;
         }
-        for (size_t i = 0; i < loads.size(); ++i) {
-            auto& load = loads[i];
-            std::copy_n(trials[i]->getVelocityVector(), load.transportRate.size(), load.transportRate.begin());
+        if (!hasTravelStop) {
+            for (size_t i = 0; i < loads.size(); ++i) {
+                auto& load = loads[i];
+                std::copy_n(trials[i]->getVelocityVector(), load.transportRate.size(), load.transportRate.begin());
+            }
         }
-        for (const auto& constraint : trialRows) {
+        for (size_t i = 0; i < trialRows.size(); ++i) {
+            const auto& constraint = trialRows[i];
+            if (const auto* trialStop = dynamic_cast<const SweptPrismaticLimit*>(constraint.get())) {
+                auto* stop = static_cast<SweptPrismaticLimit*>(constraints[i]);
+                travelResults.emplace_back(stop, trialStop->stepState());
+            }
             auto& impulses = constraintImpulses.emplace_back();
             for (int row = 0; row < constraint->getNumRows(); ++row) {
                 impulses.push_back(constraint->getAppliedImpulse(row));
             }
+        }
+        for (const auto& joint : trialJoints) {
+            rigidJointResults.push_back(joint->result());
         }
         for (int i = 0; i < dispatcher.getNumManifolds(); ++i) {
             const auto* manifold = dispatcher.getManifoldByIndexInternal(i);
@@ -674,6 +1065,7 @@ class FoldPairStep final : private btActionInterface {
                                            manifold->getContactPoint(point)});
             }
         }
+        publishPredictedPairs(staged, trials, solvedSources);
         return true;
     }
 
@@ -681,8 +1073,18 @@ class FoldPairStep final : private btActionInterface {
 
     void restoreSolvedImpulses() const {
         auto* dispatcher = world.getDispatcher();
+        std::vector<const btCollisionObject*> neighbours;
         for (int i = 0; i < dispatcher->getNumManifolds(); ++i) {
             auto* manifold = dispatcher->getManifoldByIndexInternal(i);
+            // Pairs covered by the exact box-face rule; only their solved face normals are written back.
+            const btCollisionObject* material = nullptr;
+            const btCollisionObject* box = nullptr;
+            bool boxSecond = false;
+            const bool facePair = articulation::box_face::materialBoxPair(*manifold, material, box, boxSecond);
+            if (facePair) {
+                articulation::box_face::touchedBoxes(dispatcher->getInternalManifoldPointer(),
+                                                     dispatcher->getNumManifolds(), material, box, neighbours);
+            }
             for (const auto& cached : solvedWitnesses) {
                 const bool reversed = cached.first == manifold->getBody1() && cached.second == manifold->getBody0();
                 if (!reversed && (cached.first != manifold->getBody0() || cached.second != manifold->getBody1())) {
@@ -699,12 +1101,33 @@ class FoldPairStep final : private btActionInterface {
                         (point.m_localPointB - localB).length2() > witnessRoundoffSquared) {
                         continue;
                     }
+                    // An exact box-face normal the trial solved with goes with its impulse: a public reader
+                    // composes the impulse as normal * scalar, and Bullet's next refresh measures along it
+                    //. Written only when the same rule, checked read-only on this public
+                    // point's current A and B, gives that normal; the distance is that check's face distance.
+                    // Every other point keeps its own geometry.
+                    const auto solvedNormal = sign * solved.m_normalWorldOnB;
+                    bool basisReplaced = false;
+                    btVector3 faceNormal;
+                    btScalar faceDistance;
+                    if (facePair && solvedNormal != point.m_normalWorldOnB &&
+                        articulation::box_face::pointGeometry(*manifold, point, neighbours, *box, boxSecond,
+                                                              faceNormal, faceDistance) &&
+                        faceNormal == solvedNormal) {
+                        point.m_normalWorldOnB = faceNormal;
+                        point.m_distance1 = faceDistance;
+                        basisReplaced = true;
+                    }
                     point.m_appliedImpulse = solved.m_appliedImpulse;
                     point.m_prevRHS = solved.m_prevRHS;
                     point.m_appliedImpulseLateral1 = solved.m_appliedImpulseLateral1;
                     point.m_appliedImpulseLateral2 = solved.m_appliedImpulseLateral2;
                     point.m_lateralFrictionDir1 = sign * solved.m_lateralFrictionDir1;
                     point.m_lateralFrictionDir2 = sign * solved.m_lateralFrictionDir2;
+                    if (basisReplaced) {
+                        // A basis cached for the old normal is void: the bit follows the solved point exactly.
+                        point.m_contactPointFlags &= ~BT_CONTACT_FLAG_LATERAL_FRICTION_INITIALIZED;
+                    }
                     point.m_contactPointFlags |= solved.m_contactPointFlags & BT_CONTACT_FLAG_LATERAL_FRICTION_INITIALIZED;
                     break;
                 }
@@ -713,8 +1136,17 @@ class FoldPairStep final : private btActionInterface {
     }
 
     void updateAction(btCollisionWorld*, btScalar) override {
-        // Match contacts in their solve frames before material witness
-        // transport. The persistent ground witness keeps its solved load.
+        // The public manifolds keep Bullet's persistent points, which the private trial
+        // filtered before solving; drop the same internal-face points here so that no
+        // reader sees them (decision D8). Then match contacts in their solve frames before
+        // material witness transport. The persistent ground witness keeps its solved load.
+        auto* publicDispatcher = world.getDispatcher();
+        if (publicDispatcher->getNumManifolds() > 0) {
+            articulation::removeInternalFaceContacts(publicDispatcher->getInternalManifoldPointer(),
+                                       publicDispatcher->getNumManifolds());
+            normalizeMaterialWitnesses(publicDispatcher->getInternalManifoldPointer(),
+                                       publicDispatcher->getNumManifolds());
+        }
         restoreSolvedImpulses();
         SpanHull::refreshAll(world, hulls, phaseSupports);
         if (!phaseSupports.empty()) {
@@ -730,6 +1162,12 @@ class FoldPairStep final : private btActionInterface {
             for (size_t row = 0; row < constraintImpulses[i].size(); ++row) {
                 constraints[i]->internalSetAppliedImpulse(int(row), constraintImpulses[i][row]);
             }
+        }
+        for (const auto& result : rigidJointResults) {
+            result.install();
+        }
+        for (const auto& [stop, state] : travelResults) {
+            stop->installStepState(state);
         }
         installedContacts.publish(world, phaseContacts.data(), phaseContacts.size());
         shapesInstalled = true;
@@ -757,11 +1195,23 @@ class FoldPairStep final : private btActionInterface {
     }
 
     bool advance(btScalar dt) {
-        if (!collectFoldPairs() || !collectParticipants()) {
+        // Generation boundary for the live world: every detection since the last step
+        // (the installing step's own and the post-install refresh) has written its narrow-phase points
+        // before this transaction copies, transports or solves any of them.
+        if (world.getDispatcher()->getNumManifolds() > 0) {
+            normalizeMaterialWitnesses(world.getDispatcher()->getInternalManifoldPointer(),
+                                       world.getDispatcher()->getNumManifolds());
+        }
+        if (!collectSpans() || !collectParticipants()) {
             return false;
         }
         contactImpulses.resize(loads.size());
-        const bool continuous = responsiveRigidBodies.empty() &&
+        // The standalone span and generic travel intervals participate in
+        // the same detached solve. The guided continuous limit case is
+        // dispatched by stepMaterialWorld before entering this transaction.
+        const bool canStagePhases = !hasStandaloneSpan && !hasTravelStop && rigidJoints.empty() &&
+                                    !hasInterpolatedCrease && !hasContactMotion;
+        const bool continuous = canStagePhases && responsiveRigidBodies.empty() &&
             std::none_of(ordinaryColliders.begin(), ordinaryColliders.end(),
                          [&](auto* collider) { return hasResponsivePair(*collider); });
         const auto islands = continuous ? phaseIslands() : std::vector<PhaseIsland>{};
@@ -770,13 +1220,13 @@ class FoldPairStep final : private btActionInterface {
             installStep(dt, island);
             return true;
         }
-        const bool preparedPhases = continuous ?
+        const bool preparedPhases = canStagePhases && (continuous ?
                 (islands.empty() ? preparePairedImpact(dt) : prepareDeforming(islands, dt)) :
-                prepareRigidImpact(dt);
+                prepareRigidImpact(dt));
         if (!preparedPhases && !prepareTrial(dt)) {
             return false;
         }
-        MaterialTrialInstall installation(world, loads, constraints,
+        MaterialTrialInstall installation(world, loads, constraints, rigidJoints,
                                           std::move(rigidResponses), std::move(rigidMotions));
         installStep(dt, installation);
         return true;
@@ -784,9 +1234,6 @@ class FoldPairStep final : private btActionInterface {
 
 public:
     static bool tryAdvance(btMultiBodyDynamicsWorld& world, btScalar dt) {
-        if (world.getNumConstraints()) {
-            return false;
-        }
         for (int i = 0; i < world.getNumCollisionObjects(); ++i) {
             auto* collider = btMultiBodyLinkCollider::upcast(world.getCollisionObjectArray()[i]);
             if (collider && dynamic_cast<MaterialHullOwner*>(collider->getCollisionShape())) {

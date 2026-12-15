@@ -10,9 +10,9 @@ class MaterialShape final : public btCompoundShape, public ContactMap, public Ma
 public:
     MaterialShape(btMultiBodyLinkCollider& carrier, OwnerPoint start, OwnerPoint end,
                   int director, const btVector3& axis, btScalar halfHeight, btScalar halfWidth,
-                  std::optional<AdjacentSpan> adjacent)
+                  std::optional<AdjacentSpan> adjacent, std::optional<CreaseCoordinates> crease = std::nullopt)
         : btCompoundShape(false),
-          ContactMap(*carrier.m_multiBody, carrier.m_link, start, end, director, axis, adjacent),
+          ContactMap(*carrier.m_multiBody, carrier.m_link, start, end, director, axis, adjacent, crease),
           geometry(carrier, *this, halfHeight, halfWidth, this) {}
 
     SpanHull& spanHull() override { return geometry; }

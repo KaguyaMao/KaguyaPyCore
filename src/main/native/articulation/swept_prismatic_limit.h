@@ -16,6 +16,19 @@ public:
         }
     }
 
+    struct StepState {
+        btScalar arrivalSeconds;
+        bool regionHistory;
+    };
+
+    StepState stepState() const { return {arrivalSeconds, regionHistory}; }
+
+    void installStepState(StepState state) {
+        arrivalSeconds = state.arrivalSeconds;
+        regionHistory = state.regionHistory;
+        impactSide = -1;
+    }
+
     btScalar arrivalTime() const { return arrivalSeconds; }
 
     void recordMaterialArrival(btScalar seconds) {

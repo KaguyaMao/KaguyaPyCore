@@ -41,3 +41,13 @@ natives/windows/x86_64/bulletjme.dll
 ## 发布边界
 
 最终 Spark Core JAR 内嵌 wrapper 与 native；Kotlin for Forge 仍是正常 Forge 前置。第三方许可见根目录 `THIRD_PARTY_NOTICES.md`。
+
+## 可选双精度多体构建（外部补丁集）
+
+默认单精度构建直接使用上游官方 `SpMtRelease` 原生二进制。启用 `-Dspark.physics.articulation.level=true` 时加载的双精度 `natives/articulation/<platform>/x86_64/libbulletjme.*` 与 `libarticulation_api.*` 不修改上游仓库，而是通过外置补丁集在构建期生成：
+
+- 上游版本锁定与文件 SHA-256 清单：`patches/libbulletjme/upstream.cmake`（Libbulletjme `23.2.0`，提交 `f06cb29c87745558de04482e716a4aff7238807d`）。
+- 外部统一 diff 补丁：`patches/libbulletjme/0001..0005.patch`（`0001`–`0003` 为核心/R1 必需补丁，`0004`–`0005` 为历史 D7 专用，待 R1 验收进入 N6 后删除）。
+- 构建期应用脚本：`patches/libbulletjme/apply_patches.cmake`（校验原文件 SHA-256 后复制到构建目录应用 `git apply`，上游源码目录严格只读）。
+- 本地一键构建：`scripts/build-articulation-natives.sh`。
+- 双平台（Linux + Windows）自动化构建与打包：`.github/workflows/articulation-natives.yml`。

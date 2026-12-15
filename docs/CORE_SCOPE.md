@@ -5,11 +5,18 @@
 
 ## 1. 核心库负责什么
 
+可选双精度多体 API 支持定义、初态、运动学、聚合惯性响应、材料映射和已安装材料凸体的
+只读距离。共同非线性世界求解、量产 Level 接线和平台及性能验证仍在推进。
+[ARTICULATION_API](ARTICULATION_API.md)
+
 KaguyaPyCore 只提供通用 Bullet 基础设施：
 
 - 每 Level 一个物理线程、固定 60 Hz、每 MC tick 三子步。
 - 主线程快照 -> 数值计划 -> 物理线程 Bullet 对象。
 - 通用 Minecraft voxel/AABB 地形碰撞构建。
+- 实体物理仅显式准入 `PhysicsVehicle` 载具及组件；普通实体没有代理或逐子步调度。
+- 完整及局部方块、跨激活区段的精确碰撞盒并集合并；保留真实孔洞和边界。
+- 可选双精度 Level 按原始盒边界创建独立的零边距凸体，位置和半尺寸以 double 安装。
 - detached `TerrainRegionSnapshot`、revision token 和按 consumer ID 管理的区域请求；不含车辆策略。
 - 通用刚体、形状、关节、owner、碰撞组和生命周期。
 - 通用动态履带运行段 `TrackRun` 的创建、销毁和状态读取。
@@ -20,6 +27,11 @@ KaguyaPyCore 只提供通用 Bullet 基础设施：
 - 通用 joint 的两端局部 constraint frame 与关节坐标观测。
 - 不含车型语义的一维 SI 弹簧—阻尼原语：行程窗口、压缩/回弹阻尼、缓冲块、
   对称绝对力上限，返回带符号力。
+- 通用 owner 求解细分/世界迭代请求、实际原生步长和双切向摩擦行，见 `SOLVER_CONTRACT.md`；
+  60 Hz 基础时钟、单线程所有权和车型策略边界保持不变。
+- 1.4.8 的 `SubstepStamp` 标识单次 native solve，贯穿 Pre/contact/resolved/Post；旧基础步计数不变。
+  连续移动端点 JNI 候选仅位于 opt-in 测试集，不是已发布的通用约束 API。
+- 解后接触可提供两侧世界见证及同子步的反作用冲量。 [接触合同](SOLVER_CONTRACT.md#contact-solver)
 
 ## 2. 核心库不负责什么
 

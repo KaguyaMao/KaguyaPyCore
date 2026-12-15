@@ -25,20 +25,27 @@ object PhysicsLevelEvents {
 
     @SubscribeEvent(priority = EventPriority.HIGH)
     fun onLevelTick(event: TickEvent.LevelTickEvent) {
-        if (event.phase == TickEvent.Phase.START) SparkPhysics.get(event.level).requestStep()
+        // Request the physics batch at tick END so inputs, turret aiming and firing recoils
+        // written during entity ticks enter this tick's physics steps immediately instead of
+        // waiting an extra 50 ms server tick.
+        if (event.phase == TickEvent.Phase.END) SparkPhysics.get(event.level).requestStep()
     }
 
     @SubscribeEvent
     fun onChunkLoad(event: ChunkEvent.Load) {
         val level = event.level as? Level ?: return
         val chunk = event.chunk as? LevelChunk ?: return
-        SparkPhysics.get(level).terrainManager.onChunkLoaded(chunk)
+        val physics = SparkPhysics.get(level)
+        if (physics is ClientPhysicsLevel && !physics.isTerrainManagerInitialized) return
+        physics.terrainManager.onChunkLoaded(chunk)
     }
 
     @SubscribeEvent
     fun onChunkUnload(event: ChunkEvent.Unload) {
         val level = event.level as? Level ?: return
-        SparkPhysics.get(level).terrainManager.onChunkUnloaded(event.chunk.pos)
+        val physics = SparkPhysics.get(level)
+        if (physics is ClientPhysicsLevel && !physics.isTerrainManagerInitialized) return
+        physics.terrainManager.onChunkUnloaded(event.chunk.pos)
     }
 
     // Ticket levels describe ticking eligibility, not chunk lifetime. Loaded

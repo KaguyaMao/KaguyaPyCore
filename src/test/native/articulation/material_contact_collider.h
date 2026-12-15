@@ -2,16 +2,95 @@
 #pragma once
 
 #include "BulletDynamics/Featherstone/btMultiBodyLinkCollider.h"
+#include "BulletCollision/NarrowPhaseCollision/btManifoldPoint.h"
 #include "BulletCollision/CollisionShapes/btCollisionShape.h"
 #include "material_span_frame.h"
 #include <array>
 #include <optional>
 
 namespace material_surface {
+// The manifold point whose solver row or feedback is being assembled.
+inline thread_local const btManifoldPoint* fillWitness = nullptr;
+// Side of fillWitness being filled or recorded: 0 for the manifold's body 0, 1 for body 1. Set explicitly
+// by the generated solver next to fillWitness (Codex review 0092: positions cannot tell A from B at zero gap).
+inline thread_local int fillWitnessSide = 0;
+
+// Expose the current manifold point only for a row setup or force feedback call.
+class WitnessRowScope {
+public:
+    WitnessRowScope(const btManifoldPoint& point, int side)
+        : previousPoint(fillWitness), previousSide(fillWitnessSide) {
+        fillWitness = &point;
+        fillWitnessSide = side;
+    }
+
+    WitnessRowScope(const WitnessRowScope&) = delete;
+    WitnessRowScope& operator=(const WitnessRowScope&) = delete;
+
+    ~WitnessRowScope() {
+        fillWitness = previousPoint;
+        fillWitnessSide = previousSide;
+    }
+
+private:
+    const btManifoldPoint* previousPoint;
+    int previousSide;
+};
+
+// Material coordinates held by the active solve batch for manifold witnesses (decision D8-A, see
+// material_witness_coordinates.h). Side 0 is the manifold's body 0, side 1 its body 1.
+struct WitnessCoordinateLookup {
+    // Coordinates held for the side, or nullptr. `rejected` is set when the batch claimed the side but its
+    // generation frame rejected the witness: the caller must then report, never relocate.
+    virtual const Coordinates* find(const btManifoldPoint* point, int side, bool& rejected) const = 0;
+
+protected:
+    ~WitnessCoordinateLookup() = default;
+};
+inline thread_local WitnessCoordinateLookup* witnessCoordinates = nullptr;
+
+inline const Coordinates* lookupWitnessCoordinates(const btManifoldPoint& point, int side) {
+    if (!witnessCoordinates) {
+        return nullptr;
+    }
+    bool rejected = false;
+    const auto* located = witnessCoordinates->find(&point, side, rejected);
+    if (rejected) {
+        throw std::domain_error("Manifold witness lies beyond the installed material span");
+    }
+    return located;
+}
+
 struct AdjacentSpan {
     OwnerPoint outer;
     bool atStart;
     int carrierLink;
+};
+
+// Fold point of a pair that has no owner link of its own (an interpolated crease).
+// With a the start of the first span and b the end of the second span,
+//   p = (1 - fraction) a + fraction b + height n,  n = unit(director x (b - a)),
+// the same normal SpanFrame uses for that chord, so a positive height follows the
+// material height offset. The owner sets both values between steps; within a step
+// the crease moves only with a and b. Loads on it are transposed to a, b and the
+// director by material_surface::map, so the crease has no degree of freedom or mass.
+// Units: fraction is dimensionless, height is in metres.
+struct CreaseCoordinates {
+    btScalar fraction;
+    btScalar height;
+};
+
+inline void validateCrease(const CreaseCoordinates& crease) {
+    if (!std::isfinite(double(crease.fraction)) || !std::isfinite(double(crease.height)) ||
+        !(crease.fraction > 0) || !(crease.fraction < 1)) {
+        throw std::invalid_argument("An interpolated crease needs a fraction inside (0, 1) and a finite height");
+    }
+}
+
+struct ContactMotion {
+    // Desired world velocity of this surface relative to its partner (m/s).
+    btVector3 velocity;
+    btScalar frictionLimit;
 };
 
 class ContactMap {
@@ -22,6 +101,50 @@ class ContactMap {
     int directorLink;
     btVector3 directorLocal;
     std::optional<AdjacentSpan> adjacent;
+    // Present only for an interpolated crease. The crease end of this span then stores the
+    // pair's start point (see the constructor); its position always comes from creaseInBase.
+    std::optional<CreaseCoordinates> crease;
+    std::optional<ContactMotion> motion;
+
+    // Outer points of the pair in material order: start of the first span, end of the second.
+    const OwnerPoint& creaseStart() const { return adjacent->atStart ? adjacent->outer : first; }
+    const OwnerPoint& creaseEnd() const { return adjacent->atStart ? second : adjacent->outer; }
+
+    btVector3 creaseInBase(const btMultiBody& tree) const {
+        const auto a = pointInBase(tree, creaseStart());
+        const auto b = pointInBase(tree, creaseEnd());
+        const auto axis = quatRotate(tree.getWorldToBaseRot(), tree.localDirToWorld(directorLink, directorLocal));
+        return map(a, b, axis, crease->fraction, crease->height, 0, btVector3(0, 0, 0)).point;
+    }
+
+    // Endpoint of this span in the base frame; the crease end is evaluated from the pair.
+    btVector3 endInBase(const btMultiBody& tree, bool firstEnd) const {
+        if (crease && adjacent->atStart == firstEnd) {
+            return creaseInBase(tree);
+        }
+        return pointInBase(tree, firstEnd ? first : second);
+    }
+
+    // Loads of one material reaction on the pair's two outer points and the director.
+    struct OuterLoads {
+        btVector3 start, end, torque;
+    };
+
+    OuterLoads outerLoads(const SpanFrame::Reaction& reaction) const {
+        const auto& tree = *m_multiBody;
+        const auto a = tree.localPosToWorld(creaseStart().link, creaseStart().local);
+        const auto b = tree.localPosToWorld(creaseEnd().link, creaseEnd().local);
+        const auto axis = tree.localDirToWorld(directorLink, directorLocal);
+        const bool atFirst = adjacent->atStart;
+        const auto split = map(a, b, axis, crease->fraction, crease->height, 0,
+                               atFirst ? reaction.first : reaction.second);
+        // The second span's own end is the pair end and its neighbour the pair start;
+        // the first span's own start is the pair start and its neighbour the pair end.
+        if (atFirst) {
+            return {reaction.neighbor + split.forceA, reaction.second + split.forceB, reaction.torque + split.axisTorque};
+        }
+        return {reaction.first + split.forceA, reaction.neighbor + split.forceB, reaction.torque + split.axisTorque};
+    }
 
     static btVector3 pointInBase(const btMultiBody& tree, const OwnerPoint& point) {
         auto local = point.local;
@@ -52,6 +175,10 @@ class ContactMap {
             directorLink != other.directorLink || directorLocal != other.directorLocal) {
             return false;
         }
+        if (crease.has_value() != other.crease.has_value() ||
+            (crease && (crease->fraction != other.crease->fraction || crease->height != other.crease->height))) {
+            return false;
+        }
         const auto& crease = adjacent->atStart ? first : second;
         const auto& outer = adjacent->atStart ? second : first;
         const auto& otherCrease = other.adjacent->atStart ? other.first : other.second;
@@ -63,7 +190,14 @@ class ContactMap {
     template<class Apply>
     btVector3 distribute(const btVector3& point, const btVector3& load, Apply apply) const {
         const auto geometry = frame(*m_multiBody, btTransform::getIdentity());
-        const auto reaction = geometry.reaction(geometry.locate(point), load);
+        const auto* stored = fillWitness ? lookupWitnessCoordinates(*fillWitness, fillWitnessSide) : nullptr;
+        const auto reaction = geometry.reaction(stored ? *stored : geometry.locate(point), load);
+        if (crease) {
+            const auto loads = outerLoads(reaction);
+            apply(creaseStart(), loads.start);
+            apply(creaseEnd(), loads.end);
+            return loads.torque;
+        }
         apply(first, reaction.first);
         apply(second, reaction.second);
         if (adjacent) apply(adjacent->outer, reaction.neighbor);
@@ -82,9 +216,10 @@ class ContactMap {
 
 public:
     ContactMap(btMultiBody& tree, int carrier, OwnerPoint a, OwnerPoint b,
-                    int axisLink, const btVector3& axisLocal, std::optional<AdjacentSpan> neighbor = std::nullopt)
+                    int axisLink, const btVector3& axisLocal, std::optional<AdjacentSpan> neighbor = std::nullopt,
+                    std::optional<CreaseCoordinates> interpolatedCrease = std::nullopt)
         : m_multiBody(&tree), carrierLink(carrier), first(a), second(b),
-          directorLink(axisLink), directorLocal(axisLocal), adjacent(neighbor) {
+          directorLink(axisLink), directorLocal(axisLocal), adjacent(neighbor), crease(interpolatedCrease) {
         for (int link : {carrier, a.link, b.link, axisLink}) {
             if (link < -1 || link >= tree.getNumLinks()) {
                 throw std::invalid_argument("Material contact owner outside the tree");
@@ -99,6 +234,29 @@ public:
             }
             requireFinite(adjacent->outer.local);
         }
+        if (crease) {
+            if (!adjacent) throw std::invalid_argument("An interpolated crease belongs to a fold pair");
+            validateCrease(*crease);
+            // Store the pair start at the crease end so that both spans of a pair hold equal
+            // owner points for sharesFoldWith and translatesWith.
+            (adjacent->atStart ? first : second) = creaseStart();
+        }
+    }
+
+    bool hasInterpolatedCrease() const { return crease.has_value(); }
+
+    const std::optional<CreaseCoordinates>& creaseCoordinates() const { return crease; }
+
+    // Owner update between steps; the caller refreshes the installed hulls of both spans.
+    void setCrease(const CreaseCoordinates& coordinates) {
+        if (!crease) throw std::logic_error("Only an interpolated crease can be moved by its owner");
+        validateCrease(coordinates);
+        crease = coordinates;
+    }
+
+    btVector3 creasePoint(const btMultiBody& tree) const {
+        if (!crease) throw std::logic_error("Expected an interpolated crease");
+        return tree.localPosToWorld(-1, creaseInBase(tree));
     }
 
     bool owns(const btMultiBody& tree, int link) const {
@@ -111,16 +269,22 @@ public:
         return first.link == link && second.link == link && (!adjacent || adjacent->outer.link == link);
     }
 
+    const std::optional<ContactMotion>& contactMotion() const { return motion; }
+
+    void setContactMotion(std::optional<ContactMotion> target) { motion = target; }
+
     ContactMap forTrial(btMultiBody& tree) const {
-        return ContactMap(tree, carrierLink, first, second, directorLink, directorLocal, adjacent);
+        ContactMap copy(tree, carrierLink, first, second, directorLink, directorLocal, adjacent, crease);
+        copy.setContactMotion(motion);
+        return copy;
     }
 
     bool internalEndNormal(const btVector3& point, const btVector3& outward) const {
         if (!adjacent) return false;
         // Form both directions before adding the common world translation.
         // Normalizing a short span amplifies errors in world endpoints.
-        const auto start = pointInBase(*m_multiBody, first);
-        const auto end = pointInBase(*m_multiBody, second);
+        const auto start = endInBase(*m_multiBody, true);
+        const auto end = endInBase(*m_multiBody, false);
         const auto outer = pointInBase(*m_multiBody, adjacent->outer);
         const auto pin = adjacent->atStart ? start : end;
         const auto edge = end - start;
@@ -144,24 +308,32 @@ public:
     }
 
     std::pair<btVector3, btVector3> endpoints(const btMultiBody& tree) const {
+        if (crease) {
+            return {tree.localPosToWorld(-1, endInBase(tree, true)), tree.localPosToWorld(-1, endInBase(tree, false))};
+        }
         return {tree.localPosToWorld(first.link, first.local), tree.localPosToWorld(second.link, second.local)};
     }
 
+    // Link owners for the continuous phase steps, which require a fold owned by a link.
+    // FoldPairStep never stages phases with an interpolated crease; fail loudly if reached.
     std::pair<int, int> endpointLinks() const {
+        if (crease) throw std::logic_error("Phase geometry requires a link-owned fold point");
         return {first.link, second.link};
     }
 
     std::optional<int> adjacentOuterLink() const {
+        if (crease) throw std::logic_error("Phase geometry requires a link-owned fold point");
         return adjacent ? std::optional<int>(adjacent->outer.link) : std::nullopt;
     }
 
     bool collapsed(const btMultiBody& tree) const {
+        if (crease) return endInBase(tree, true) == endInBase(tree, false);
         return pointInBase(tree, first) == pointInBase(tree, second);
     }
 
     SpanFrame frame(const btMultiBody& tree, const btTransform& fromWorld) const {
-        const auto start = pointInBase(tree, first);
-        const auto end = pointInBase(tree, second);
+        const auto start = endInBase(tree, true);
+        const auto end = endInBase(tree, false);
         const auto axis = fromWorld.getBasis() * tree.localDirToWorld(directorLink, directorLocal);
         auto result = spanFromBase(tree, fromWorld, start, end, axis);
         if (adjacent) {
@@ -180,8 +352,8 @@ public:
             return {frame(tree, fromWorld), other.frame(tree, fromWorld)};
         }
 
-        const auto start = pointInBase(tree, first);
-        const auto end = pointInBase(tree, second);
+        const auto start = endInBase(tree, true);
+        const auto end = endInBase(tree, false);
         const auto outer = pointInBase(tree, adjacent->outer);
         const auto axis = fromWorld.getBasis() * tree.localDirToWorld(directorLink, directorLocal);
         const auto& otherStart = adjacent->atStart ? outer : end;
@@ -197,7 +369,9 @@ public:
               btAlignedObjectArray<btScalar>& scalars, btAlignedObjectArray<btVector3>& vectors,
               btAlignedObjectArray<btMatrix3x3>& matrices) const {
         const auto geometry = frame(*m_multiBody, btTransform::getIdentity());
-        fillAtCoordinates(geometry, geometry.locate(point), direction, destination, scalars, vectors, matrices);
+        const auto* stored = fillWitness ? lookupWitnessCoordinates(*fillWitness, fillWitnessSide) : nullptr;
+        fillAtCoordinates(geometry, stored ? *stored : geometry.locate(point), direction, destination,
+                          scalars, vectors, matrices);
     }
 
     void fillAtCoordinates(const SpanFrame& geometry, Coordinates coordinate, const btVector3& direction,
@@ -210,6 +384,25 @@ public:
             m_multiBody->fillConstraintJacobianMultiDof(owner.link, m_multiBody->localPosToWorld(owner.link, owner.local),
                                                        zero, load, out, scalars, vectors, matrices);
         };
+        if (crease) {
+            // Every load ends on the pair's outer points. Use the same translating-frame form as
+            // below with the pair start as reference: its row carries the whole load, the end
+            // contributes through its relative velocity, the director through its couple.
+            const auto loads = outerLoads(reaction);
+            std::vector<btScalar> part(count);
+            std::vector<btScalar> reference(count);
+            pointRow(creaseStart(), direction, destination);
+            pointRow(creaseEnd(), loads.end, part.data());
+            pointRow(creaseStart(), loads.end, reference.data());
+            for (int i = 0; i < count; ++i) {
+                destination[i] += part[i] - reference[i];
+            }
+            directorRow(*m_multiBody, directorLink, loads.torque, part.data(), scalars, vectors, matrices);
+            for (int i = 0; i < count; ++i) {
+                destination[i] += part[i];
+            }
+            return;
+        }
         // Sum endpoint wrenches in the first endpoint's translating frame.
         // Its common translation does work against the total load. Each
         // other endpoint contributes only through its relative velocity.

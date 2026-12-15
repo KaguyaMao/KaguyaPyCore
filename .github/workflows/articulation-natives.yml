@@ -1,0 +1,152 @@
+name: Build Articulation Natives (Linux & Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'patches/libbulletjme/**'
+      - 'src/main/native/**'
+      - 'src/test/native/articulation/**'
+      - 'scripts/build-articulation-natives.sh'
+      - '.github/workflows/articulation-natives.yml'
+  pull_request:
+    paths:
+      - 'patches/libbulletjme/**'
+      - 'src/main/native/**'
+      - 'src/test/native/articulation/**'
+      - 'scripts/build-articulation-natives.sh'
+      - '.github/workflows/articulation-natives.yml'
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++
+
+      - name: Build Linux x86_64 double-precision articulation natives
+        run: |
+          chmod +x scripts/build-articulation-natives.sh
+          ./scripts/build-articulation-natives.sh \
+            --platform linux \
+            --build-dir build/articulation-linux \
+            --output-dir build/staged-articulation-natives
+
+      - name: Run Core JNI articulation precision tests (Linux)
+        run: |
+          ./gradlew articulationPrecisionTest \
+            -ParticulationBulletLibrary=build/articulation-linux/libbulletjme.so \
+            -ParticulationRowsLibrary=build/articulation-linux/libarticulation_rows.so \
+            -ParticulationStateLibrary=build/articulation-linux/libarticulation_state.so \
+            -ParticulationApiLibrary=build/articulation-linux/libarticulation_api.so \
+            --no-daemon --console=plain
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: articulation-natives-linux
+          path: build/staged-articulation-natives/linux/x86_64/
+
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            git
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-python
+
+      - name: Build Windows x86_64 double-precision articulation natives
+        shell: msys2 {0}
+        run: |
+          JAVA_HOME_WIN="$(cygpath -m "${JAVA_HOME}")"
+          export JAVA_HOME="${JAVA_HOME_WIN}"
+          ./scripts/build-articulation-natives.sh \
+            --platform windows \
+            --build-dir build/articulation-windows \
+            --output-dir build/staged-articulation-natives \
+            -- \
+            -DJAVA_INCLUDE_PATH="${JAVA_HOME_WIN}/include" \
+            -DJAVA_INCLUDE_PATH2="${JAVA_HOME_WIN}/include/win32" \
+            -DJAVA_AWT_INCLUDE_PATH="${JAVA_HOME_WIN}/include"
+
+      - name: Verify no MinGW runtime DLL leakage
+        shell: msys2 {0}
+        run: |
+          for dll in build/staged-articulation-natives/windows/x86_64/*.dll; do
+            echo "=== ${dll} ==="
+            deps="$(objdump -p "${dll}" | grep 'DLL Name:' || true)"
+            echo "${deps}"
+            if echo "${deps}" | grep -iE 'libgcc|libstdc|libgomp|libwinpthread'; then
+              echo "Unexpected MinGW runtime DLL dependency in ${dll}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Run Core JNI articulation precision tests (Windows)
+        shell: bash
+        run: |
+          ./gradlew articulationPrecisionTest \
+            -ParticulationBulletLibrary=build/articulation-windows/libbulletjme.dll \
+            -ParticulationRowsLibrary=build/articulation-windows/libarticulation_rows.dll \
+            -ParticulationStateLibrary=build/articulation-windows/libarticulation_state.dll \
+            -ParticulationApiLibrary=build/articulation-windows/libarticulation_api.dll \
+            --no-daemon --console=plain
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: articulation-natives-windows
+          path: build/staged-articulation-natives/windows/x86_64/
+
+  package-articulation-jar:
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: articulation-natives-linux
+          path: build/staged-articulation-natives/linux/x86_64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: articulation-natives-windows
+          path: build/staged-articulation-natives/windows/x86_64
+
+      - name: Build dual-platform articulation JAR
+        run: |
+          ./gradlew jar \
+            -ParticulationNativeRoot=build/staged-articulation-natives \
+            -ParticulationNativePlatforms=linux,windows \
+            --no-daemon --console=plain
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spark-core-articulation-jar
+          path: build/libs/*-articulation.jar

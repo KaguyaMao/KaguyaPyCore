@@ -147,7 +147,8 @@ public:
 #endif
 inline bool fit(const std::vector<std::vector<double>>& equations, const std::vector<double>& targets,
                 size_t width, std::vector<std::vector<double>>* basis, std::vector<double>& values,
-                bool considerSparseOrder, AffineReflectors* independentRows = nullptr) {
+                bool considerSparseOrder, AffineReflectors* independentRows = nullptr,
+                double rankThresholdSquared = 1e-20) {
     // Identical normalized rows span the same direction. Factor it once;
     // the least-squares fit below still counts each occurrence and target.
     std::unordered_multimap<size_t, size_t> lookup;
@@ -206,7 +207,6 @@ inline bool fit(const std::vector<std::vector<double>>& equations, const std::ve
     // the actual tail near cancellation, using the squared-norm form of
     // LAPACK's xGEQP3 partial-norm test.
     const double refreshRatio = std::sqrt(std::numeric_limits<double>::epsilon());
-    constexpr double rankThresholdSquared = 1e-20;
     std::vector<double> normSquared(count);
     for (size_t column = 0; column < count; ++column) {
         normSquared[column] = squaredTail(transposed[column], 0);
@@ -442,15 +442,16 @@ inline bool fit(const std::vector<std::vector<double>>& equations, const std::ve
 inline bool fitStickingAffineSpace(const std::vector<std::vector<double>>& equations,
                                    const std::vector<double>& targets, size_t width,
                                    std::vector<std::vector<double>>& basis,
-                                   std::vector<double>& values) {
+                                   std::vector<double>& values,
+                                   double rankThresholdSquared = 1e-20) {
     // The sparse ordering scans and permutes coordinates. Small systems
     // do not amortize that work.
     constexpr size_t minimumSparseDimension = 64;
     if (width >= minimumSparseDimension && equations.size() >= minimumSparseDimension &&
-        sticking_detail::fit(equations, targets, width, &basis, values, true)) {
+        sticking_detail::fit(equations, targets, width, &basis, values, true, nullptr, rankThresholdSquared)) {
         return true;
     }
-    return sticking_detail::fit(equations, targets, width, &basis, values, false);
+    return sticking_detail::fit(equations, targets, width, &basis, values, false, nullptr, rankThresholdSquared);
 }
 
 // Select equal row and column indices from the current normalized response.

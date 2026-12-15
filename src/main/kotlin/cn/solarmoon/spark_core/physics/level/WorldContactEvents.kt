@@ -10,6 +10,38 @@ import com.jme3.bullet.collision.PhysicsCollisionObject
 import com.jme3.bullet.collision.PersistentManifolds
 import net.minecraft.world.phys.Vec3
 import net.minecraftforge.common.MinecraftForge
+import net.minecraftforge.eventbus.EventBus
+import net.minecraftforge.eventbus.ListenerList
+import net.minecraftforge.eventbus.api.Event
+import net.minecraftforge.eventbus.api.EventListenerHelper
+
+/**
+ * O(1) zero-allocation check for whether [MinecraftForge.EVENT_BUS] currently has any
+ * registered listener for a given event type. Falls back to true if reflection is blocked.
+ */
+internal object ForgeBusListeners {
+    private val busId: Int = runCatching {
+        val bus = MinecraftForge.EVENT_BUS
+        if (bus is EventBus) {
+            val field = EventBus::class.java.getDeclaredField("busID")
+            field.isAccessible = true
+            field.getInt(bus)
+        } else {
+            -1
+        }
+    }.getOrDefault(-1)
+
+    private val needsCollisionList: ListenerList? = listenerListOf(NeedsCollisionEvent::class.java)
+    private val contactList: ListenerList? = listenerListOf(PhysicsContactEvent::class.java)
+    private val conceivedList: ListenerList? = listenerListOf(PhysicsContactConceivedEvent::class.java)
+
+    private fun listenerListOf(clazz: Class<out Event>): ListenerList? =
+        if (busId < 0) null else runCatching { EventListenerHelper.getListenerList(clazz) }.getOrNull()
+
+    fun hasNeedsCollision(): Boolean = needsCollisionList == null || needsCollisionList.getListeners(busId).isNotEmpty()
+    fun hasContact(): Boolean = contactList == null || contactList.getListeners(busId).isNotEmpty()
+    fun hasConceived(): Boolean = conceivedList == null || conceivedList.getListeners(busId).isNotEmpty()
+}
 
 internal class WorldContactEvents(private val level: PhysicsLevel) {
     fun needsCollision(bodyA: PhysicsCollisionObject, bodyB: PhysicsCollisionObject): Boolean {
@@ -20,16 +52,21 @@ internal class WorldContactEvents(private val level: PhysicsLevel) {
             bodyA.collisionGroup, bodyA.collideWithGroups,
             bodyB.collisionGroup, bodyB.collideWithGroups,
         )
-        val ownerA = bodyA.owner
-        val ownerB = bodyB.owner
-        if (result && ownerA != null && ownerA === ownerB &&
-            !CollisionRules.ownerAllows(
-                bodyA.collideWithOwnerGroups, bodyB.collisionGroup,
-                bodyB.collideWithOwnerGroups, bodyA.collisionGroup,
-            )
-        ) {
-            result = false
+        if (result) {
+            val rtA = BodyRuntime.peek(bodyA)
+            val rtB = BodyRuntime.peek(bodyB)
+            val ownerA = rtA?.owner
+            val ownerB = rtB?.owner
+            if (ownerA != null && ownerA === ownerB &&
+                !CollisionRules.ownerAllows(
+                    rtA.collideWithOwnerGroups, bodyB.collisionGroup,
+                    rtB.collideWithOwnerGroups, bodyA.collisionGroup,
+                )
+            ) {
+                result = false
+            }
         }
+        if (!ForgeBusListeners.hasNeedsCollision()) return result
         val event = NeedsCollisionEvent(bodyA, bodyB, result)
         MinecraftForge.EVENT_BUS.post(event)
         return event.shouldCollide
@@ -40,11 +77,31 @@ internal class WorldContactEvents(private val level: PhysicsLevel) {
         bodyA: PhysicsCollisionObject,
         bodyB: PhysicsCollisionObject,
     ): Boolean {
-        // Bullet calls this from btManifoldResult::addContactPoint BEFORE the
-        // point enters the manifold, so a brand-new contact can be configured
-        // for the same substep's solver. onContactProcessed only sees points
-        // that already existed on the previous refresh.
-        acceptConceivedContact(bodyA, bodyB, manifoldPointId)
+        val rtA = BodyRuntime.peek(bodyA)
+        val rtB = BodyRuntime.peek(bodyB)
+        val wantsA = rtA != null && (rtA.contactListenerMask and BodyRuntimeData.MASK_CONCEIVED) != 0
+        val wantsB = rtB != null && (rtB.contactListenerMask and BodyRuntimeData.MASK_CONCEIVED) != 0
+        val wantsBus = ForgeBusListeners.hasConceived()
+        if (!wantsA && !wantsB && !wantsBus) return true
+        val pointA = ManifoldPoint(manifoldPointId, 0)
+        val pointB = ManifoldPoint(manifoldPointId, 1)
+        if (wantsA) {
+            val listA = rtA!!.listeners[PhysicsBodyEvent.ConceivedContact::class]
+            if (listA != null && listA.isNotEmpty()) {
+                val event = PhysicsBodyEvent.ConceivedContact(bodyA, bodyB, pointA, pointB)
+                for (handler in listA) handler(event)
+            }
+        }
+        if (wantsB) {
+            val listB = rtB!!.listeners[PhysicsBodyEvent.ConceivedContact::class]
+            if (listB != null && listB.isNotEmpty()) {
+                val event = PhysicsBodyEvent.ConceivedContact(bodyB, bodyA, pointB, pointA)
+                for (handler in listB) handler(event)
+            }
+        }
+        if (wantsBus) {
+            MinecraftForge.EVENT_BUS.post(PhysicsContactConceivedEvent(bodyA, bodyB, pointA, pointB, manifoldPointId))
+        }
         return true
     }
 
@@ -54,45 +111,41 @@ internal class WorldContactEvents(private val level: PhysicsLevel) {
         bodyB: PhysicsCollisionObject,
         manifoldPointId: Long,
     ) {
+        val rtA = BodyRuntime.peek(bodyA)
+        val rtB = BodyRuntime.peek(bodyB)
+        if (!bodyA.isStatic) {
+            if (rtA != null) rtA.colliding = true else bodyA.isColliding = true
+        }
+        if (!bodyB.isStatic) {
+            if (rtB != null) rtB.colliding = true else bodyB.isColliding = true
+        }
+        val wantsA = rtA != null && (rtA.contactListenerMask and BodyRuntimeData.MASK_CONTACT) != 0
+        val wantsB = rtB != null && (rtB.contactListenerMask and BodyRuntimeData.MASK_CONTACT) != 0
+        val wantsBus = ForgeBusListeners.hasContact()
+        if (!wantsA && !wantsB && !wantsBus) return
         val pointA = ManifoldPoint(manifoldPointId, 0)
         val pointB = ManifoldPoint(manifoldPointId, 1)
-        bodyA.isColliding = true
-        bodyB.isColliding = true
         val frame = level.tickCount
         val stamp = level.substepStamp
-        if (bodyA.hasBodyEventListeners<PhysicsBodyEvent.Contact>()) {
-            val snapshot = snapshotContact(space, manifoldPointId, 0, bodyA, bodyB, frame, stamp)
-            bodyA.triggerBodyEvent(PhysicsBodyEvent.Contact(bodyA, bodyB, pointA, pointB, snapshot))
+        if (wantsA) {
+            val listA = rtA!!.listeners[PhysicsBodyEvent.Contact::class]
+            if (listA != null && listA.isNotEmpty()) {
+                val snapshot = snapshotContact(space, manifoldPointId, 0, bodyA, bodyB, frame, stamp)
+                val event = PhysicsBodyEvent.Contact(bodyA, bodyB, pointA, pointB, snapshot)
+                for (handler in listA) handler(event)
+            }
         }
-        if (bodyB.hasBodyEventListeners<PhysicsBodyEvent.Contact>()) {
-            val snapshot = snapshotContact(space, manifoldPointId, 1, bodyB, bodyA, frame, stamp)
-            bodyB.triggerBodyEvent(PhysicsBodyEvent.Contact(bodyB, bodyA, pointB, pointA, snapshot))
+        if (wantsB) {
+            val listB = rtB!!.listeners[PhysicsBodyEvent.Contact::class]
+            if (listB != null && listB.isNotEmpty()) {
+                val snapshot = snapshotContact(space, manifoldPointId, 1, bodyB, bodyA, frame, stamp)
+                val event = PhysicsBodyEvent.Contact(bodyB, bodyA, pointB, pointA, snapshot)
+                for (handler in listB) handler(event)
+            }
         }
-        MinecraftForge.EVENT_BUS.post(PhysicsContactEvent(bodyA, bodyB, pointA, pointB, manifoldPointId))
-    }
-
-    /**
-     * First-chance hook for a contact point that is about to be created.
-     *
-     * Runs before the point is added to the manifold, so a tangential target
-     * configured here applies to the same substep's solver instead of waiting
-     * for the next refresh. The point already carries its normal, local
-     * positions and part indices at this stage.
-     *
-     * Listeners must not reject the contact by returning false: filtering here
-     * would silently remove collision response that `needsCollision` already
-     * approved.
-     */
-    private fun acceptConceivedContact(
-        bodyA: PhysicsCollisionObject,
-        bodyB: PhysicsCollisionObject,
-        manifoldPointId: Long,
-    ) {
-        val pointA = ManifoldPoint(manifoldPointId, 0)
-        val pointB = ManifoldPoint(manifoldPointId, 1)
-        bodyA.triggerBodyEvent(PhysicsBodyEvent.ConceivedContact(bodyA, bodyB, pointA, pointB))
-        bodyB.triggerBodyEvent(PhysicsBodyEvent.ConceivedContact(bodyB, bodyA, pointB, pointA))
-        MinecraftForge.EVENT_BUS.post(PhysicsContactConceivedEvent(bodyA, bodyB, pointA, pointB, manifoldPointId))
+        if (wantsBus) {
+            MinecraftForge.EVENT_BUS.post(PhysicsContactEvent(bodyA, bodyB, pointA, pointB, manifoldPointId))
+        }
     }
 }
 
@@ -107,18 +160,12 @@ internal fun PhysicsSpace.publishResolvedContacts(level: PhysicsLevel) {
         if (phasePairs != null && contactPair(idA, idB) in phasePairs) continue
         val bodyA = PhysicsCollisionObject.findInstance(idA) ?: continue
         val bodyB = PhysicsCollisionObject.findInstance(idB) ?: continue
+        if ((bodyA.isStatic || !bodyA.isActive) && (bodyB.isStatic || !bodyB.isActive)) continue
         val wantsA = bodyA.hasBodyEventListeners<PhysicsBodyEvent.ResolvedContact>()
         val wantsB = bodyB.hasBodyEventListeners<PhysicsBodyEvent.ResolvedContact>()
         if (!wantsA && !wantsB) continue
         for (point in PersistentManifolds.listPointIds(manifold)) {
-            if (wantsA) {
-                val snapshot = snapshotContact(this, point, 0, bodyA, bodyB, frame, stamp)
-                bodyA.triggerBodyEvent(PhysicsBodyEvent.ResolvedContact(bodyA, bodyB, snapshot))
-            }
-            if (wantsB) {
-                val snapshot = snapshotContact(this, point, 1, bodyB, bodyA, frame, stamp)
-                bodyB.triggerBodyEvent(PhysicsBodyEvent.ResolvedContact(bodyB, bodyA, snapshot))
-            }
+            dispatchResolvedContactPoint(this, point, bodyA, bodyB, wantsA, wantsB, frame, stamp)
         }
     }
 }
@@ -141,19 +188,21 @@ private fun MultiBodySpace.publishPhaseContacts(frame: Long, stamp: SubstepStamp
         val wantsPartner = partner.hasBodyEventListeners<PhysicsBodyEvent.ResolvedContact>()
         if (!wantsCarrier && !wantsPartner) continue
         val start = (index / 2) * NativePhaseContacts.VALUES_PER_POINT
+        val carrierPoint = contacts.pointVector(start)
+        val partnerPoint = contacts.pointVector(start + 3)
         val normal = contacts.pointVector(start + 6)
         val impulse = contacts.pointVector(start + 9)
         val normalImpulse = contacts.values[start + 12].toFloat()
         val closingSpeed = contacts.values[start + 13]
         if (wantsCarrier) {
-            val snapshot = ContactSnapshot(contacts.pointVector(start), normal, impulse, closingSpeed, normalImpulse,
+            val snapshot = ContactSnapshot(carrierPoint, normal, impulse, closingSpeed, normalImpulse,
                 carrier.bodyId, partner.bodyId, frame, stamp)
-            carrier.triggerBodyEvent(PhysicsBodyEvent.ResolvedContact(carrier, partner, snapshot))
+            carrier.triggerBodyEvent(PhysicsBodyEvent.ResolvedContact(carrier, partner, snapshot, partnerPoint))
         }
         if (wantsPartner) {
-            val snapshot = ContactSnapshot(contacts.pointVector(start + 3), normal.scale(-1.0), impulse.scale(-1.0),
+            val snapshot = ContactSnapshot(partnerPoint, normal.scale(-1.0), impulse.scale(-1.0),
                 closingSpeed, normalImpulse, partner.bodyId, carrier.bodyId, frame, stamp)
-            partner.triggerBodyEvent(PhysicsBodyEvent.ResolvedContact(partner, carrier, snapshot))
+            partner.triggerBodyEvent(PhysicsBodyEvent.ResolvedContact(partner, carrier, snapshot, carrierPoint))
         }
     }
     return phasePairs

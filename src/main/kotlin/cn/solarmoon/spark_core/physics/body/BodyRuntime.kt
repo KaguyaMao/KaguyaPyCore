@@ -19,10 +19,32 @@ data class BodyRuntimeData(
     @Volatile var collideWithOwnerGroups: Int = CollisionGroups.NONE,
     @Volatile var showDebugWithoutMask: Boolean = false,
     @Volatile var attachedEntity: Entity? = null,
+    /** 热路径接触事件监听器 O(1) 位掩码，避免每接触点做 ConcurrentHashMap<KClass> 哈希查询。 */
+    @Volatile var contactListenerMask: Int = 0,
     val listeners: ConcurrentHashMap<KClass<out PhysicsBodyEvent>, CopyOnWriteArrayList<(PhysicsBodyEvent) -> Unit>> = ConcurrentHashMap()
 ) {
     companion object {
+        internal const val MASK_CONCEIVED = 1 shl 0
+        internal const val MASK_CONTACT = 1 shl 1
+        internal const val MASK_RESOLVED = 1 shl 2
         private val nextBodyId = java.util.concurrent.atomic.AtomicLong(0)
+
+        internal fun maskBitFor(clazz: KClass<out PhysicsBodyEvent>): Int = when (clazz) {
+            PhysicsBodyEvent.ConceivedContact::class -> MASK_CONCEIVED
+            PhysicsBodyEvent.Contact::class -> MASK_CONTACT
+            PhysicsBodyEvent.ResolvedContact::class -> MASK_RESOLVED
+            else -> 0
+        }
+    }
+
+    @PublishedApi
+    internal fun refreshContactListenerMask(clazz: KClass<out PhysicsBodyEvent>) {
+        val bit = maskBitFor(clazz)
+        if (bit == 0) return
+        synchronized(listeners) {
+            val hasAny = listeners[clazz]?.isNotEmpty() == true
+            contactListenerMask = if (hasAny) contactListenerMask or bit else contactListenerMask and bit.inv()
+        }
     }
 }
 
@@ -31,8 +53,14 @@ object BodyRuntime {
 
     fun of(body: PhysicsCollisionObject): BodyRuntimeData = data.computeIfAbsent(body) { BodyRuntimeData() }
 
+    /** Non-allocating lookup for hot read/dispatch paths (returns null for plain terrain bodies). */
+    fun peek(body: PhysicsCollisionObject): BodyRuntimeData? = data[body]
+
     fun remove(body: PhysicsCollisionObject) {
-        data.remove(body)?.listeners?.clear()
+        data.remove(body)?.let {
+            it.contactListenerMask = 0
+            it.listeners.clear()
+        }
     }
 }
 
@@ -51,7 +79,7 @@ var PhysicsCollisionObject.name: String
     set(value) { BodyRuntime.of(this).name = value }
 
 var PhysicsCollisionObject.owner: PhysicsHost?
-    get() = BodyRuntime.of(this).owner
+    get() = BodyRuntime.peek(this)?.owner
     set(value) {
         val runtime = BodyRuntime.of(this)
         val event = PhysicsBodyEvent.OwnerChanged(runtime.owner, value)
@@ -69,33 +97,52 @@ var PhysicsCollisionObject.owner: PhysicsHost?
     }
 
 var PhysicsCollisionObject.isColliding: Boolean
-    get() = BodyRuntime.of(this).colliding
-    internal set(value) { BodyRuntime.of(this).colliding = value }
+    get() = BodyRuntime.peek(this)?.colliding == true
+    internal set(value) {
+        if (!value) {
+            BodyRuntime.peek(this)?.colliding = false
+        } else {
+            BodyRuntime.of(this).colliding = true
+        }
+    }
 
 var PhysicsCollisionObject.collideWithOwnerGroups: Int
-    get() = BodyRuntime.of(this).collideWithOwnerGroups
+    get() = BodyRuntime.peek(this)?.collideWithOwnerGroups ?: CollisionGroups.NONE
     set(value) { BodyRuntime.of(this).collideWithOwnerGroups = value }
 
 var PhysicsCollisionObject.shouldShowDebugBoxWhenNonColldeWith: Boolean
-    get() = BodyRuntime.of(this).showDebugWithoutMask
+    get() = BodyRuntime.peek(this)?.showDebugWithoutMask == true
     set(value) { BodyRuntime.of(this).showDebugWithoutMask = value }
 
 internal var PhysicsCollisionObject.attachedEntity: Entity?
-    get() = BodyRuntime.of(this).attachedEntity
+    get() = BodyRuntime.peek(this)?.attachedEntity
     set(value) { BodyRuntime.of(this).attachedEntity = value }
 
 inline fun <reified T : PhysicsBodyEvent> PhysicsCollisionObject.onBodyEvent(noinline handler: (T) -> Unit): Subscription {
     val runtime = BodyRuntime.of(this)
     val wrapper: (PhysicsBodyEvent) -> Unit = { handler(it as T) }
     runtime.listeners.computeIfAbsent(T::class) { CopyOnWriteArrayList() }.add(wrapper)
-    return Subscription { runtime.listeners[T::class]?.remove(wrapper) }
+    runtime.refreshContactListenerMask(T::class)
+    return Subscription {
+        runtime.listeners[T::class]?.remove(wrapper)
+        runtime.refreshContactListenerMask(T::class)
+    }
 }
 
 internal fun PhysicsCollisionObject.triggerBodyEvent(event: PhysicsBodyEvent) {
-    BodyRuntime.of(this).listeners[event::class]?.forEach { it(event) }
+    val list = BodyRuntime.peek(this)?.listeners?.get(event::class) ?: return
+    if (list.isEmpty()) return
+    for (handler in list) {
+        handler(event)
+    }
 }
 
-internal inline fun <reified T : PhysicsBodyEvent> PhysicsCollisionObject.hasBodyEventListeners(): Boolean =
-    BodyRuntime.of(this).listeners[T::class]?.isNotEmpty() == true
+internal inline fun <reified T : PhysicsBodyEvent> PhysicsCollisionObject.hasBodyEventListeners(): Boolean {
+    val runtime = BodyRuntime.peek(this) ?: return false
+    val bit = BodyRuntimeData.maskBitFor(T::class)
+    if (bit != 0) return (runtime.contactListenerMask and bit) != 0
+    val list = runtime.listeners[T::class] ?: return false
+    return list.isNotEmpty()
+}
 
 internal fun PhysicsCollisionObject.clearSparkRuntime() = BodyRuntime.remove(this)

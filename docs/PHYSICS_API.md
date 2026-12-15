@@ -3,6 +3,121 @@
 更新时间：2026-10-22
 范围：通用 Bullet 能力。车辆专用逻辑见 `SuperbWarfare:docs/physics/`。
 
+显式加载的双精度多体 API 提供多体定义、入世界前初态、实际点运动学、同树聚合惯性响应、
+材料表面映射和已安装凸体的只读距离。[ARTICULATION_API](ARTICULATION_API.md)
+
+共同非线性世界步进仍在验证。[NONLINEAR_STEP_CONTRACT](NONLINEAR_STEP_CONTRACT.md)
+
+## 工作树 NativeConstraintRows 接入候选（2026-11-10）
+
+`physics.constraint.NativeConstraintRows`在单个`PhysicsSoftSpace`中安装通用多体行，
+采用同一物理线程创建、更新及关闭；先把全部独立动态体加入世界，关闭会话后才能移除
+参与体。底层每个世界仅允许一个原生会话，重复安装明确失败且回滚新建的零行岛连接。
+参与体要求单位linear/angular factor；地形等待时先close，恢复factor后重新创建。
+现有Bullet接触/普通关节继续参与原生迭代；不支持多线程岛池、静态/kinematic参与体。
+
+行系数每体linear3/angular3，bounds每行target/lower/upper；`setCompliance`紧随
+每次`update`，单位为速度/冲量。可变长接触另需真实表面坐标、端面/来源/截面和对端
+半空间图，零长碰撞由调用方显式安装EmptyShape且保持材料质量/惯量。
+此API尚未作为新版本交付，下游完整运行时和Windows仍待验证。
+
+2026-11-15 工作树增加 `WorldConstraintRows.attach(space,bodies)`：每个world共用一个
+`NativeConstraintRows`，每个机制独占自己的动态体和行/端面/接触映射。各setter只替换
+脱离调用方数组的候选值，`commit()` 安装完整快照；失败恢复先前已提交状态。跨机制接触在
+同一次求解交换反作用；关闭一个block重建剩余块，最后一个关闭恢复原solver。
+刚体不能重复归属，factor锁定或移除刚体前须先close；世界恢复前所有block先close再rebind。
+当前零行岛连接把已准入体放在一个岛内，独立Jacobian块保留稀疏消元，但不是按接触岛拆分
+的最终性能实现。每个block的`impulses`/`contactImpulses`按本机制体序返回；后者末四项计数、
+`blockStats`、做功与动量审计总量是全世界统计，不得标为单车统计。仍需实体多车承载/驾驶验收。
+
+2026-11-15 工作树新增 `setProjectedBounds(true)`：有限冲量行与双边连接在同一次原生
+迭代中求解。未饱和的柔性行留在整块内；遇到限力时更新有效集合、重新分解并重建接触
+响应，受限行携带全部双边反作用。单向行程限位可使用零compliance及单侧冲量界。
+接触不因弹簧饱和而缩放到零。默认关闭保持旧调用语义；不是位姿/速度事后投影。
+
+2026-11-15 工作树新增 `surfaceVelocity(participant, worldPoint)`：在物理线程读取已提交
+变形表面在真实接触点的世界速度，尚未加入本次外力积分。`NativeConstraintRows`使用会话
+体序，`WorldConstraintRows`使用本owner体序；另一owner退出后自动重排，pending setter
+不影响查询。该映射与法向/摩擦冲量反作用共用同一个原生函数，包含移动端面位置、独立
+端面旋转、共同法线来源以及对端裁切反作用；不修改刚体位姿或速度。零长/未配置表面返回
+材料刚体该点速度，不创建表面。非零表面保留原三维端面投影>=.2检查。关闭会话、错误
+体序、非有限位置或离开端面chart明确拒绝。只查询一个表面及其来源，不逐接触扫描全世界。
+Core v174原生47/47、发行入口及共享服务6/6、普通测试183/183通过；下游待同依赖复核，
+不构成自由落体精度、带载角点瞬切或二维摩擦修复完成。
+
+工作树 `setCoupledFriction(true)` 将同一真实接触点的两条切向行配对，使用含交叉项的
+2×2有效逆质量，在 `|lambda_t| <= mu * lambda_n` 圆盘上求最大耗散解。启用时必须使用
+世界双切向模式。默认关闭，`WorldConstraintRows`共享服务显式启用；本服务的调用方须
+提供完整Coulomb系数，不再按独立标量方框除sqrt(2)。没有双切向或另一动态接触体未准入
+时该接触保持原有Bullet路径，调用方不能把它解释为已耦合的圆盘。
+
+二维行使用与法向相同的变形表面反作用，包含连接约束的完整响应。限力触发时更新有效
+集合、重新分解并重建法向/切向缓存。零有效逆质量仍保留连接反作用，不能用自由刚体
+响应替代。每个接触点的圆盘只约束该点；不是整个owner或载具一侧的总电机/制动预算。
+法向和二维切向缓存包含全部参与体反作用，不筛除小系数。每步重建数值响应，拓扑、
+法线、惯量或限位有效集合变化不能继续使用旧响应。零摩擦接触保留法向求解。
+v184原生52/52、普通183/183通过，包含锁住切向平移/接触力臂转动时的零秩反作用；
+共享发行入口包含在普通测试中。SBW v371同依赖真实Level7/7和原客户端编译准备通过；
+v372基本189/194、5失败、0跳过，新增反向零摩擦目标8.963651mm，v373定向复现相同。
+SBW仅张力路径修正后v375基本190/194、4失败、0跳过，反向4.668939mm通过；v376同版
+真实Level7/7及原测试客户端编译准备通过。原四项物理失败和完整worker超预算保持。
+
+工作树新增 `pointSeparation(participant, worldPoint, radius)`，读取当前刚体上已经安装的
+凸形状及compound子形状变换、margin，返回点球到各子体的最小带符号分离量；空形状
+返回正无穷。重叠compound内部取各子体最小值，不是整个并集的最短退出距离。查询
+不创建探针刚体、不修改材料状态或候选chart，owner退出后仍用本owner体序。已保留
+完整裁切面的凸包使用真实面/边解析距离，避免EPA在亚毫米薄段内部误报正号；其余
+凸体使用Bullet查询，非凸或计算失败明确拒绝。非有限输入/负radius/错误体序同样拒绝。
+
+穿透恢复存在stock split仅移动碰撞体、绕过机构约束的缺陷：最小负例在零物理速度下
+单独移动被捕获体3mm。把该恢复移入完整法向真实冲量的候选，虽通过原生55/55和普通
+185/185，却在SBW真实Level静载2.954秒出现无有限裁切体积并隔离，结构6/7。因此
+该恢复候选已撤回生产，仅实验入口可显式启用以保留负例/来源反作用/范围测试，生产
+无启用API且维持原路径。按实际距离直接退休支撑的下游候选也已撤下；两项缺陷均未
+修复完成。构建使用本次生成扩展时，暂存资源显式依赖原生构建，防止同一Gradle调用
+把重建前旧库装入JAR；产物hash必须单独核对。
+
+`PhysicsLevel.addWorldRebuildParticipant` 在物理线程注册：`beforeWorldDestroy` 在旧世界
+仍有效时释放原生会话，`afterWorldRebuild(world)` 在刚体、关节、地形重新加入后绑定新世界。
+回调不应提交异步工作；抛错会拒绝恢复。普通关闭仍使用shutdown participant，注册者关闭时
+必须dispose此订阅。该API不自动重建调用方会话或恢复车型状态。
+
+构建时显式`-PconstraintRowsLibrary=<built-runtime-library>`将独立运行库及SHA256
+资源加入Core；未提供时不携带该适配器。开发覆盖为`spark.physics.rows.library`，
+与实验入口`spark.physics.endpoint.library`独立。运行库锁定Libbulletjme23.2.0单精度。
+
+## Solver contract（1.20.1-1.4.4-solver-contract）
+
+只读 `PhysicsLevel.stepProgress` 的 `requestedSteps` 统计 60 Hz 请求步。
+`completedNanos` 在原生调用返回后计入已积分时间，进入 Post 后抛异常的步也计入。
+`pendingSteps` 不含已经取入批次的工作。`lagSeconds` 使用请求时间减已积分时间，
+因此包含批内尚未完成的时间和失败未完成时间。
+它不能单独区分地形暂停、游戏暂停和吞吐不足，需同时读取状态、地形等待与帧计时。
+在原生Post回调内读取时当前子步尚未计入完成数；该计数不会改变dt、追赶调度或物理状态。
+
+`NativeConstraintRows.setStationFrames` 的 source=-1 时不旋转法线，pivot为静态世界切面点；
+默认零pivot保持原语义。结合 `setSharedCutNormals`，该点用于共同切面转动的接触力矩臂。
+source>=0时pivot仍为对应来源刚体的局部坐标。所有非零端面继续要求三维方向投影绝对值>=.2。
+
+1.4.8 (`substep-stamp`) 新增 `PhysicsLevel.substepStamp` 与 `ContactSnapshot.substepStamp`。
+`SubstepStamp(epoch, baseStep, subdivision, subdivisions, substep, dtSeconds, simulationSeconds)`
+在每次 native update 前生成，其 Pre/contact/resolved/Post 共用同一值；`subdivision` 从 0 开始，
+`substep` 在同一个 Level 生命周期内逐次尝试递增，`simulationSeconds` 是已积分时间，
+`completedSeconds` 是本次尝试积分后的目标时间。世界恢复后 epoch 增加，已积分时间保留。
+批次内尚未开始的固定步重新入队，已执行的回调不自动重放。
+首步前 stamp 为 null。旧 `ContactSnapshot.physicsFrame` 和 `tickCount` 保持 60 Hz 基础步语义，
+不能当作细分求解唯一 ID。此版本扩展数据类构造器，依赖方必须重新编译。
+
+1.4.7 (`contact-dispatch`) 保留 1.4.6 的固定步欠时，按刚体事件订阅状态构造接触快照；
+未订阅的 body 不再生成 Contact/ResolvedContact 数据。全局接触事件、订阅者回调时点和字段不变。
+
+新增 `PhysicsLevel.solverSubsteps`（owner 最大请求，1..8）、`solverIterations`
+（owner 最大请求，10..200）和 `stepSeconds`（当前原生 dt）。调用 `request(owner, count)`，
+在失败回滚/关闭时 `release(owner)`；Level teardown 清空并关闭请求管理器。
+`tickCount` 保持 60 Hz，Pre/contact/resolved/Post 每个细分 update 执行。
+世界默认启用两个切向摩擦行；已有 conceived/processed 回调和求解后快照继续使用。
+完整单位、边界和采样规则见 [`SOLVER_CONTRACT.md`](SOLVER_CONTRACT.md)。
+
 ## Detached 地形缓存（1.20.1-1.4.3-physics-metrics 工作树）
 
 `PhysicsChunkManager.requestRegion(consumerId, bounds)` 在游戏线程续期一个消费者的区域；
@@ -35,6 +150,13 @@ Mixin 未生效时 API 会抛出带目标类名的异常，而不是静默返回
 
 ## 创建与加入刚体
 
+2026-11-15 工作树变更：实体必须显式实现 `physics.PhysicsVehicle`（包含脱离的载具组件）
+才能被 `trackEntity` 纳入逐子步调度。普通实体加入世界不再创建运动学 AABB，不采集其姿态，
+不发送逐子步实体事件。`SkipDefaultPawn` 仅保留旧源码兼容，已没有自动 pawn 创建路径。
+`owner` 赋值、`attachToEntity` 和 `addBody` 拒绝非载具 Entity；通用非实体宿主、地形和
+测试用独立物理体仍可使用。`CollisionObjectEntity` 的自动创建/加入也需要此显式准入。
+SBW 的 `VehicleEntity` 与 `TurretWreckEntity` 已适配；依赖方需要重新编译。
+
 原生 shape/body 必须在物理线程创建：
 
 ```java
@@ -60,7 +182,7 @@ owner 和运行时监听器会清理。
 - `NONE`：不主动匹配任何组。
 - `TERRAIN`：Minecraft 地形静态刚体。
 - `PHYSICS_BODY`：普通动态刚体。
-- `PAWN`：默认实体代理。
+- `PAWN`：保留旧碰撞位；不再自动生成实体代理。
 - `TRIGGER`：传感器。
 - `CHASSIS`：载具车体。
 - `WHEEL`：悬挂轮。
@@ -70,8 +192,7 @@ owner 和运行时监听器会清理。
 动态 body 的 mask 必须包含 `TERRAIN`。地形静态体自身的 mask 可以是 `NONE`：
 `PhysicsWorld.needsCollision` 仍允许动态体与地形接触。
 
-自带运动的实体若自己创建刚体，应实现 `SkipDefaultPawn`，否则加入世界时会再挂一个
-kinematic AABB pawn。
+载具自己管理刚体与关节的创建和清理；标记 `PhysicsVehicle` 本身不会创建额外代理。
 
 ## 关节
 
@@ -192,12 +313,16 @@ if (frame != null) {
 同时重写两份视图，`epoch` 在物理世界重建时改变且不同 epoch 不插值。
 
 `PhysicsFrameSnapshot.metrics` 是通用性能诊断值，分开记录主线程 terrain request（含合并请求次数和
-被 `stepQueued` 丢弃的请求数）、实体姿态采集、worker queue wait、worker terrain apply、Bullet update、
+被 `stepQueued` 合并的请求数；1.4.6 起合并请求保留其固定步数）、实体姿态采集、worker queue wait、worker terrain apply、Bullet update、
 嵌套的 pre/post 回调成本、帧末 body capture，以及 body/terrain/callback 遍历数量。它不是硬实时保证，
 也不是某个车型的验收限值。
 
 `ContactSnapshot` 附带 `selfId`/`otherId` 与 `physicsFrame`，可在离开物理线程后关联接触；
 `impulse` 是作用在 self 上的 N*s 冲量，`closingSpeed` 为沿法向的接近速度。
+解后事件 `ResolvedContact.otherPoint` 是接触对侧的独立世界坐标值，单位为米。
+两侧订阅者各自收到本侧的 `snapshot.point` 与互换后的 `otherPoint`。旧三参数构造的 `otherPoint` 为 null。
+可选双精度 Level 的接触见证、法向和冲量向量从原生流形按双精度采集。
+标量 `normalImpulse` 保留 Float 类型。材料点接近速度仍待接入。
 
 静态刚体（地形、零质量 body）不读取线/角速度：Libbulletjme 对静态体的速度 getter 有断言，
 核心统一按 `isDynamic` 判断并报告零速度。
@@ -244,3 +369,42 @@ if (frame != null) {
 
 下游不得依赖这些接口。清理计划见
 `SuperbWarfare:docs/physics/LEGACY_CLEANUP.md`。
+## Native rows contact audit output (2026-11-14)
+
+`NativeConstraintRows.contactImpulses()` is a read-only solved-contact snapshot. For each
+participant, six floats contain the contact linear impulse in N·s and angular impulse in
+N·m·s, in world axes and participant order. Four trailing floats contain mapped normal-row
+count, mapped friction-row count, and the absolute normal/friction scalar impulse sums.
+Custom rows are separate: `impulses()` begins with `6 * participantCount` body-wrench
+entries and then custom-row scalar impulses. Independent consumers must use that offset.
+This output does not establish energy conservation or any downstream acceptance by itself.
+
+`preciseWork()` returns five doubles in joules: material kinetic-energy change, external
+force/torque work, contact work, custom-row work, and the signed residual. It uses the
+pre-integration material inertia frame and actual float velocity endpoints with double
+midpoint/products. Existing `solveWork()`/`physicalWork()` float reports remain unchanged.
+This is a diagnostic precision correction; no impulses or velocities are modified. A caller
+can independently reconstruct work from material snapshots, row coefficients, `impulses()`
+and `contactImpulses()`, without reading these native totals.
+# 2026-11-16 双精度接线候选
+
+`NativePhysicsLoader`新增显式`spark.physics.bullet.library`及对应
+`spark.physics.bullet.sha256`输入：要求完整23.2.0、double、
+thread-safe库，默认资源仍为单精度。`spark.physics.rows.library`显式扩展在首次body
+访问前核对scalar位宽，拒绝ABI混用。不能把此候选当成默认发行平台已迁移。
+
+`NativeConstraintRows.bodyState(body)`只读实际位置3、四元数xyzw4、线速度3、角速度3、
+逆质量、局部逆惯量3、重力3，全部double返回；单精度世界的值仅扩大表示精度。
+`updateDouble`要求double标量库，输入六维Jacobian及target/lower/upper，拒绝单精度。
+`impulsesDouble`、`contactImpulsesDouble`保留实际冲量累计精度；共享服务同名方法按
+owner局部体序切片。旧float方法保留。独立JVM最小验证通过，完整整车正在复核。
+
+只读`contactSolveState()`返回世界共同求解的接触行快照，每行8个double：种类0法向/
+1摩擦、原生行号、冲量、目标速度、解出速度、compliance、原生上下限。摩擦原生上下限
+只表示系数，实际二维摩擦仍受共同Coulomb圆盘限制；此诊断不等于完整接触互补门通过。
+快照在积分前取得，WorldConstraintRows此方法是世界统计，不能标成owner局部结果。
+
+`WorldConstraintRows.updateDouble`和`setComplianceDouble`保留double候选快照、跨owner
+合并、失败回滚与重建精度；同世界旧float行按原值扩大，Float.MAX_VALUE无界哨兵转换为
+double无界。`NativeConstraintRows.setComplianceDouble`要求实际double标量。只有double
+输入的owner采用该路径，默认既有float调用不变；geometry接线仍为原float格式。

@@ -104,15 +104,32 @@ sourceSets.main.resources {
 }
 
 def articulationNativeRoot = providers.gradleProperty('articulationNativeRoot')
+// Platforms whose double-precision articulation natives are packaged (comma separated, default linux,windows). A
+// package for fewer platforms says so in its classifier, e.g. articulation-linux (Codex review 0424); on another
+// platform the bundle loader then fails on the missing resource instead of falling back.
+def articulationNativeExtensions = [linux: '.so', windows: '.dll']
+def articulationNativePlatforms = providers.gradleProperty('articulationNativePlatforms')
+    .map { value -> value.split(',').collect { it.trim() }.findAll { !it.isEmpty() } }
+    .getOrElse(['linux', 'windows'])
+articulationNativePlatforms.each { platform ->
+    if (!articulationNativeExtensions.containsKey(platform)) {
+        throw new GradleException("Unknown articulation native platform: ${platform}")
+    }
+}
+def allArticulationPlatforms = articulationNativePlatforms.toSorted() == articulationNativeExtensions.keySet().toSorted()
+def articulationClassifier = allArticulationPlatforms ? 'articulation' :
+    'articulation-' + articulationNativePlatforms.toSorted().join('-')
 tasks.register('stageArticulationNatives') {
     def output = layout.buildDirectory.dir('generated/articulationNativeResources')
-    def nativePaths = [linux: '.so', windows: '.dll'].collectMany { platform, extension ->
+    def nativePaths = articulationNativePlatforms.collectMany { platform ->
+        def extension = articulationNativeExtensions[platform]
         ["${platform}/x86_64/libbulletjme${extension}",
          "${platform}/x86_64/libarticulation_api${extension}"]
     }
     def sources = articulationNativeRoot.isPresent() ?
         nativePaths.collectEntries { path -> [(path): new File(file(articulationNativeRoot.get()), path)] } : [:]
     inputs.property('enabled', articulationNativeRoot.isPresent())
+    inputs.property('platforms', articulationNativePlatforms)
     inputs.files(sources.values()).withPathSensitivity(PathSensitivity.RELATIVE)
     outputs.dir(output)
     doLast {
@@ -279,7 +296,7 @@ tasks.named('sourcesJar', Jar).configure {
 
 tasks.named('jar', Jar).configure {
     if (articulationNativeRoot.isPresent()) {
-        archiveClassifier.set('articulation')
+        archiveClassifier.set(articulationClassifier)
     }
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     dependsOn tasks.named('extractLibbulletClasses')

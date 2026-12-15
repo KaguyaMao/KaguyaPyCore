@@ -15,6 +15,9 @@
 #include <type_traits>
 #include <unordered_map>
 #include "cone_candidate.h"
+#include "interior_contact.h"
+#include "internal_face_contacts.h"
+#include "material_friction.h"
 #include "active_column_basis.h"
 #include "sticking_affine.h"
 #include "sticking_fit_check.h"
@@ -34,7 +37,7 @@ struct CoupledSolverOptions {
 
 class CoupledContactSolver : public btMultiBodyConstraintSolver {
 public:
-    enum class BoundedRows { None, PointContact, SuspensionContact };
+    enum class BoundedRows { None, PointContact, SuspensionContact, MixedMaterialContact };
 
 private:
     // Store the fixed off-diagonal response in original column order.
@@ -140,7 +143,14 @@ protected:
     struct Disk {
         size_t normal, first, second;
         double friction;
+        std::array<btScalar, 3> beforeSweep{};
     };
+    struct ContactPrediction {
+        std::vector<btScalar> normal;
+        std::vector<btScalar> tangent;
+    };
+    ContactPrediction rigidPrediction;
+    ContactPrediction multiPrediction;
     int remainingSweeps = 0;
     bool distributeSticking(const std::vector<btScalar>& matrix, const std::vector<btScalar>& rhs,
                             const std::vector<Equation>& rows, const std::vector<Disk>& disks,
@@ -965,9 +975,10 @@ private:
         }
         return value;
     }
-    bool commonNormals() {
+    bool commonNormals(bool hasContactPrediction) {
         std::vector<Equation> rows;
         std::size_t rowCapacity = std::size_t(m_tmpSolverContactConstraintPool.size()) +
+                                  m_tmpSolverNonContactConstraintPool.size() +
                                   m_multiBodyNonContactConstraints.size() +
                                   m_multiBodyNormalContactConstraints.size();
         if (stickingFriction) {
@@ -986,10 +997,9 @@ private:
                                              missingRow);
         std::vector<size_t> multiTangentRows(stickingFriction ? m_multiBodyFrictionContactConstraints.size() : 0,
                                              missingRow);
-        for (int i = 0; i < m_tmpSolverContactConstraintPool.size(); ++i) {
-            auto& row = m_tmpSolverContactConstraintPool[i];
+        const auto appendRigidRow = [&](btSolverConstraint& row) {
             if (row.m_jacDiagABInv <= 0) {
-                continue;
+                return false;
             }
             Equation q;
             q.rigid = &row;
@@ -1004,10 +1014,17 @@ private:
                 End{nullptr, row.m_solverBodyIdB, 0, 0,
                     row.m_contactNormal2, row.m_relpos2CrossNormal, row.m_angularComponentB},
             };
-            if (stickingFriction) {
-                rigidNormalRows[i] = rows.size();
-            }
             rows.push_back(q);
+            return true;
+        };
+        for (int i = 0; i < m_tmpSolverContactConstraintPool.size(); ++i) {
+            if (appendRigidRow(m_tmpSolverContactConstraintPool[i]) && stickingFriction) {
+                rigidNormalRows[i] = rows.size() - 1;
+            }
+        }
+        const size_t rigidContactCount = rows.size();
+        for (int i = 0; i < m_tmpSolverNonContactConstraintPool.size(); ++i) {
+            appendRigidRow(m_tmpSolverNonContactConstraintPool[i]);
         }
         for (auto* pool : {&m_multiBodyNonContactConstraints, &m_multiBodyNormalContactConstraints}) {
             for (int i = 0; i < pool->size(); ++i) {
@@ -1082,15 +1099,28 @@ private:
                     q.rhs = row.m_rhs / row.m_jacDiagABInv;
                     q.cfm = row.m_cfm / row.m_jacDiagABInv;
                 } else {
-                    // Bullet's diagonal scaling loses the unscaled velocity
-                    // target for a locked tangent. Ordinary dry friction
-                    // targets zero relative speed in both tangent directions.
+                    // A locked tangent has zero mobility. Its prescribed speed
+                    // still contributes to slip and to the joint friction disk.
                     const auto* point = static_cast<const btManifoldPoint*>(row.m_originalContactPoint);
-                    if (!point || point->m_contactMotion1 || point->m_contactMotion2 ||
-                        (point->m_contactPointFlags & BT_CONTACT_FLAG_FRICTION_ANCHOR)) {
+                    if (!point || (point->m_contactPointFlags & BT_CONTACT_FLAG_FRICTION_ANCHOR)) {
                         return false;
                     }
-                    q.rhs = -baseSpeed(q);
+                    double targetSpeed = 0;
+                    const auto motion = material_surface::relativeContactMotion(
+                        *point, row.m_multiBodyA, row.m_linkA, row.m_multiBodyB, row.m_linkB);
+                    if (motion) {
+                        const int first = m_multiBodyNormalContactConstraints[row.m_frictionIndex].m_frictionIndex;
+                        const auto& direction = i == first ? point->m_lateralFrictionDir1 : point->m_lateralFrictionDir2;
+                        targetSpeed = motion->velocity.dot(direction);
+                    } else if (point->m_contactMotion1 != 0 || point->m_contactMotion2 != 0) {
+                        if (!material_surface::materialContact(row) ||
+                            !(point->m_contactPointFlags & BT_CONTACT_FLAG_LATERAL_FRICTION_INITIALIZED)) {
+                            return false;
+                        }
+                        const int first = m_multiBodyNormalContactConstraints[row.m_frictionIndex].m_frictionIndex;
+                        targetSpeed = i == first ? point->m_contactMotion1 : point->m_contactMotion2;
+                    }
+                    q.rhs = targetSpeed == 0 ? -baseSpeed(q) : targetSpeed - baseSpeed(q);
                     q.cfm = 0;
                 }
                 multiTangentRows[i] = rows.size();
@@ -1121,6 +1151,10 @@ private:
                 if (ni < rows.size() && ai < rows.size() && bi < rows.size()) {
                     disks.push_back(
                         {ni, ai, bi, double(m_tmpSolverContactFrictionConstraintPool[first].m_friction)});
+                    if (hasContactPrediction) {
+                        disks.back().beforeSweep = {rigidPrediction.normal[i], rigidPrediction.tangent[first],
+                                                   rigidPrediction.tangent[first + 1]};
+                    }
                 } else {
                     ++invalidDiskPairs;
                     return false;
@@ -1149,6 +1183,10 @@ private:
                 const auto bi = multiTangentRows[first + 1];
                 if (ni < rows.size() && ai < rows.size() && bi < rows.size()) {
                     disks.push_back({ni, ai, bi, double(a.m_friction)});
+                    if (hasContactPrediction) {
+                        disks.back().beforeSweep = {multiPrediction.normal[i], multiPrediction.tangent[first],
+                                                   multiPrediction.tangent[first + 1]};
+                    }
                 } else {
                     ++invalidDiskPairs;
                     return false;
@@ -1206,7 +1244,7 @@ private:
             if (!path) {
                 return;
             }
-            if (auto* file = std::fopen(path, "w")) {
+            if (auto* file = std::fopen(path, "wx")) {
                 std::fprintf(file, "%d %zu\n", n, disks.size());
                 for (int i = 0; i < n; ++i) {
                     std::fprintf(file, "%.17g %.17g %.17g %.17g", double(originalRhs[i]), double(lo[i]),
@@ -1267,7 +1305,41 @@ private:
                 }
                 const std::vector<double> lower(lo.begin(), lo.end());
                 const std::vector<double> upper(hi.begin(), hi.end());
-                if (boundedRows == BoundedRows::SuspensionContact) {
+                if (boundedRows == BoundedRows::MixedMaterialContact && interiorContact) {
+                    // A first-sweep prediction can stall before it moves the
+                    // friction disks. Keep the earlier disk impulses available
+                    // as a numerical restart. The installed impulses still
+                    // come from Equation::old for RHS and writeback.
+                    std::vector<double> beforeSweep;
+                    if (hasContactPrediction && std::any_of(disks.begin(), disks.end(), [](const Disk& disk) {
+                            return disk.beforeSweep[0] > 0;
+                        })) {
+                        beforeSweep = candidate;
+                        for (const auto& disk : disks) {
+                            beforeSweep[disk.normal] = disk.beforeSweep[0];
+                            beforeSweep[disk.first] = disk.beforeSweep[1];
+                            beforeSweep[disk.second] = disk.beforeSweep[2];
+                        }
+                    }
+                    coneSolved = articulation_cone::interiorProjectedContact(
+                        doubleValues(original), doubleValues(originalRhs), lower, upper, cones, candidate,
+                        remainingSweeps, lastSweeps, beforeSweep);
+                    if (!coneSolved && lastSweeps == 0) {
+                        // No interior start (no predicted normal load): nothing of the budget is
+                        // spent, so the original projected Newton solve takes it from the same start.
+                        candidate.clear();
+                        for (const auto& row : rows) {
+                            candidate.push_back(row.old);
+                        }
+                        coneSolved = articulation_cone::boundedProjectedContact(
+                            doubleValues(original), doubleValues(originalRhs), lower, upper, cones, candidate,
+                            remainingSweeps, lastSweeps, true);
+                    }
+                } else if (boundedRows == BoundedRows::MixedMaterialContact) {
+                    coneSolved = articulation_cone::boundedProjectedContact(
+                        doubleValues(original), doubleValues(originalRhs), lower, upper, cones, candidate,
+                        remainingSweeps, lastSweeps, true);
+                } else if (boundedRows == BoundedRows::SuspensionContact) {
                     coneSolved = articulation_cone::boundedSuspensionSweeps(
                         doubleValues(original), doubleValues(originalRhs), lower, upper, std::move(cones),
                         candidate, remainingSweeps, lastSweeps);
@@ -1689,7 +1761,8 @@ private:
                     installedResidual = std::max(installedResidual, -residual);
                 }
             }
-            const bool contact = i < normalCount && (rows[i].rigid || !rows[i].multi->m_orgConstraint);
+            const bool contact = i < normalCount &&
+                (rows[i].rigid ? i < rigidContactCount : !rows[i].multi->m_orgConstraint);
             if (contact) {
                 lastContactEndWork += x[i] * speed;
                 lastContactTargetWork += x[i] * (baseSpeed(rows[i]) + rows[i].rhs);
@@ -1737,10 +1810,12 @@ private:
         ++successes;
         return true;
     }
+protected:
     btScalar solveSingleIteration(int iteration, btCollisionObject** bodies, int count,
                                   btPersistentManifold** manifolds, int manifoldCount,
                                   btTypedConstraint** constraints, int constraintCount,
                                   const btContactSolverInfo& info, btIDebugDraw* debug) override {
+        const bool preserveContactPrediction = boundedRows == BoundedRows::MixedMaterialContact && interiorContact;
         if (usesBoundedSolve()) {
             // The upstream first sweep supplies the prediction, including warm
             // start. Spend the remaining budget on the original island matrix,
@@ -1750,7 +1825,8 @@ private:
             }
             const bool hasExternalRows = boundedRows == BoundedRows::PointContact &&
                     m_multiBodyNonContactConstraints.size() != 0;
-            if (!enabled || !stickingFriction || constraintCount || hasExternalRows ||
+            const bool hasUnsupportedRigidRows = boundedRows == BoundedRows::PointContact && constraintCount != 0;
+            if (!enabled || !stickingFriction || hasUnsupportedRigidRows || hasExternalRows ||
                 m_multiBodyTorsionalFrictionContactConstraints.size() ||
                 m_tmpSolverContactRollingFrictionConstraintPool.size() ||
                 (info.m_solverMode & SOLVER_USE_2_FRICTION_DIRECTIONS) == 0) {
@@ -1762,6 +1838,19 @@ private:
             for (int i = 0; i < m_multiBodyNormalContactConstraints.size(); ++i) {
                 normalWarmStart += m_multiBodyNormalContactConstraints[i].m_appliedImpulse;
             }
+            if (preserveContactPrediction) {
+                // The first sweep updates the existing pool slots in place.
+                const auto captureImpulses = [](const auto& pool, std::vector<btScalar>& impulses) {
+                    impulses.resize(pool.size());
+                    for (int slot = 0; slot < pool.size(); ++slot) {
+                        impulses[slot] = pool[slot].m_appliedImpulse;
+                    }
+                };
+                captureImpulses(m_tmpSolverContactConstraintPool, rigidPrediction.normal);
+                captureImpulses(m_tmpSolverContactFrictionConstraintPool, rigidPrediction.tangent);
+                captureImpulses(m_multiBodyNormalContactConstraints, multiPrediction.normal);
+                captureImpulses(m_multiBodyFrictionContactConstraints, multiPrediction.tangent);
+            }
         }
         const auto result = btMultiBodyConstraintSolver::solveSingleIteration(
             iteration, bodies, count, manifolds, manifoldCount, constraints, constraintCount, info, debug);
@@ -1770,7 +1859,7 @@ private:
             acceptedCandidate.clear();
             acceptedCone = false;
         }
-        if (enabled && !commonNormals() && usesBoundedSolve()) {
+        if (enabled && !commonNormals(preserveContactPrediction) && usesBoundedSolve()) {
             throw std::runtime_error("Contact island failed within its sweep budget");
         }
         if (usesBoundedSolve()) {
@@ -1782,8 +1871,27 @@ private:
 public:
     explicit CoupledContactSolver(CoupledSolverOptions options = {}) : options(options) {}
 
+    // Mixed material islands of a world with an interpolated crease use the primal-dual interior
+    // solve (interior_contact.h) within the same update budget. Other worlds keep the original
+    // projected Newton solve unchanged.
+    void useInteriorContact(bool enabled) { interiorContact = enabled; }
+
     const std::vector<btScalar>& lastResponseMatrix() const {
         return responseCache;
+    }
+
+    void resetPerIslandState() {
+        previousActive = 0;
+        cachedStates.clear();
+        acceptedCandidate.clear();
+        acceptedCone = false;
+        refreshResponses = true;
+        remainingSweeps = 0;
+        rigidPrediction.normal.clear();
+        rigidPrediction.tangent.clear();
+        multiPrediction.normal.clear();
+        multiPrediction.tangent.clear();
+        m_btSeed2 = 0;
     }
 
     // Both setup and every stock iteration must see the same two-direction
@@ -1794,6 +1902,8 @@ public:
                              btMultiBodyConstraint** multiConstraints, int multiCount,
                              const btContactSolverInfo& info, btIDebugDraw* debug,
                              btDispatcher* dispatcher) override {
+        // Contacts on faces inside the static box union never reach the rows (decision D8).
+        articulation::removeInternalFaceContacts(manifolds, manifoldCount);
         auto paired = info;
         if (stickingFriction) {
             paired.m_solverMode |= SOLVER_USE_2_FRICTION_DIRECTIONS;
@@ -1806,6 +1916,7 @@ public:
                         int manifoldCount, btTypedConstraint** constraints, int constraintCount,
                         const btContactSolverInfo& info, btIDebugDraw* debug,
                         btDispatcher* dispatcher) override {
+        articulation::removeInternalFaceContacts(manifolds, manifoldCount);
         auto paired = info;
         if (stickingFriction) {
             paired.m_solverMode |= SOLVER_USE_2_FRICTION_DIRECTIONS;
@@ -1816,6 +1927,7 @@ public:
     bool enabled = false;
     BoundedRows boundedRows = BoundedRows::None;
     int lastSweeps = 0;
+    bool interiorContact = false;
     btScalar normalWarmStart = 0;
     bool dumpedStickingFailure = false;
     bool stickingFriction = false;

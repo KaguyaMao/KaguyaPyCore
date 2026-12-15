@@ -5,8 +5,11 @@ import com.jme3.bullet.MultiBody;
 import com.jme3.bullet.MultiBodySpace;
 import com.jme3.bullet.PhysicsSpace;
 import com.jme3.bullet.PhysicsTickListener;
+import com.jme3.bullet.RotationOrder;
 import com.jme3.bullet.collision.shapes.EmptyShape;
+import com.jme3.bullet.joints.New6Dof;
 import com.jme3.bullet.objects.PhysicsRigidBody;
+import com.jme3.math.Matrix3f;
 import com.jme3.math.Vector3f;
 import com.simsilica.mathd.Quatd;
 import com.simsilica.mathd.Vec3d;
@@ -1070,6 +1073,25 @@ class FoldWorldContactTest {
 
     @Test
     void aRigidEndCaptureAndMaterialContactShareTheSameVelocitySolve() {
+        checkRigidEndCapture(false);
+    }
+
+    @Test
+    void aJointedRigidAnchorSharesTheMaterialContactLoad() {
+        checkRigidEndCapture(true);
+    }
+
+    private static PhysicsRigidBody installCaptureAnchor(MultiBodySpace space, float mass) {
+        var anchor = new PhysicsRigidBody(new EmptyShape(false), mass);
+        anchor.setPhysicsLocationDp(new Vec3d(-1, 0, 0));
+        anchor.setDamping(0, 0);
+        anchor.setCollisionGroup(CollisionGroups.PHYSICS_BODY);
+        anchor.setCollideWithGroups(CollisionGroups.NONE);
+        space.addCollisionObject(anchor);
+        return anchor;
+    }
+
+    private static void checkRigidEndCapture(boolean jointed) {
         var space = new MultiBodySpace(new Vector3f(-10, -10, -10), new Vector3f(10, 10, 10),
                 PhysicsSpace.BroadphaseType.DBVT);
         try {
@@ -1083,12 +1105,14 @@ class FoldWorldContactTest {
             double anchorForce = 24;
             double stiffness = 600;
             double damping = 30;
-            var anchor = new PhysicsRigidBody(new EmptyShape(false), (float) anchorMass);
-            anchor.setPhysicsLocationDp(new Vec3d(-1, 0, 0));
-            anchor.setDamping(0, 0);
-            anchor.setCollisionGroup(CollisionGroups.PHYSICS_BODY);
-            anchor.setCollideWithGroups(CollisionGroups.NONE);
-            space.addCollisionObject(anchor);
+            var anchor = installCaptureAnchor(space, (float) (jointed ? anchorMass / 2 : anchorMass));
+            // Two co-located masses linked at their centres give the same
+            // translational inertia as the original rigid anchor.
+            var jointBody = jointed ? installCaptureAnchor(space, (float) (anchorMass / 2)) : null;
+            if (jointBody != null) {
+                space.addJoint(new New6Dof(anchor, jointBody, new Vector3f(), new Vector3f(),
+                        new Matrix3f(), new Matrix3f(), RotationOrder.XYZ));
+            }
             anchor.applyCentralForce(new Vector3f(0, (float) anchorForce, 0));
 
             try (var query = new MultiBodyQueries(space, spans.tree());
@@ -1114,7 +1138,7 @@ class FoldWorldContactTest {
                         .mapToDouble(Vector3d::y).sum();
                 var fold = query.point(AXIAL_FOLD);
                 var interfacePoint = new Vector3d(.5, box.getPhysicsLocationDp(null).y - HALF_HEIGHT, 0);
-                assertAll(() -> assertEquals(captureImpulse, capture.impulses()[1], 1e-8),
+                assertAll(() -> assertEquals(captureImpulse, capture.impulses()[1], 1e-8, "capture impulse"),
                         () -> assertEquals(anchorSpeed, anchor.getLinearVelocityDp(null).y, 1e-8),
                         () -> assertEquals(anchorSpeed * STEP, anchor.getPhysicsLocationDp(null).y, 1e-8),
                         () -> assertEquals(commonSpeed, fold.velocity().y(), 1e-8),
@@ -1122,6 +1146,10 @@ class FoldWorldContactTest {
                         () -> assertEquals(-boxImpulse, materialImpulse, 1e-8),
                         () -> assertEquals(.6 * STEP, fold.position().x(), 1e-12),
                         () -> assertEquals(0, pair.pointSeparation(1, interfacePoint, 0).orElseThrow(), 1e-8));
+                if (jointBody != null) {
+                    assertEquals(anchorSpeed, jointBody.getLinearVelocityDp(null).y, 1e-8, "jointed mass speed");
+                    assertEquals(anchorSpeed * STEP, jointBody.getPhysicsLocationDp(null).y, 1e-8, "jointed mass travel");
+                }
             }
         } finally {
             space.destroy();

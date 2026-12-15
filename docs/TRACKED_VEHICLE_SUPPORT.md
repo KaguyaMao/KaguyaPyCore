@@ -5,6 +5,11 @@
 
 ## 1. 核心库负责什么
 
+可选双精度多体 API 提供材料表面映射、同树反作用聚合和已安装凸体的只读距离。
+车型层负责跟踪真实地形角点，并用实际凸体边界验证带载交接。[通用多体 API](ARTICULATION_API.md)
+
+载具可按 `SubstepStamp` 关联履带侧已解接触及地形侧世界见证。 [接触合同](SOLVER_CONTRACT.md#contact-solver)
+
 KaguyaPyCore 只提供通用物理基础设施：
 
 - 每 Level 一个物理线程、固定 60 Hz、每 MC tick 三子步；
@@ -20,6 +25,14 @@ KaguyaPyCore 只提供通用物理基础设施：
 
 核心库不认识 ZTZ-99A、轮骨骼、履带节数、车型质量、差速输入或 SBW 资源路径。
 核心也不规定车辆前进轴、电机符号或悬挂力律；这些由 SBW 在调用点映射。
+
+1.4.4 恢复当前 SBW 调用的 `solverSubsteps`、`solverIterations`、`stepSeconds` 和生产世界
+双切向摩擦求解。请求只管理通用精度与步长，不包含车型布局；接入、释放和采样规则见
+[`SOLVER_CONTRACT.md`](SOLVER_CONTRACT.md)。车型旧成绩需用新制品复核。
+
+1.4.8 的 `PhysicsLevel.substepStamp` / `ContactSnapshot.substepStamp` 区分同一基础步内
+每个原生求解；`physicsFrame` 保留 60 Hz。该 API 不定义车辆角点或驱动策略。
+移动端点 JNI 约束仅有测试集实验，不是生产 TrackRun primitive。
 
 ## 2. 地形
 

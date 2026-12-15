@@ -4,6 +4,7 @@ import com.jme3.bullet.MultiBody;
 import com.jme3.bullet.MultiBodySpace;
 import com.jme3.bullet.util.NativeLibrary;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
@@ -15,6 +16,7 @@ public final class MultiBodyQueries implements AutoCloseable {
     private final Thread owner = Thread.currentThread();
     private final MultiBodySpace space;
     private final MultiBody tree;
+    private final int linkCount;
     private final ArticulationResources binding;
     private boolean closed;
 
@@ -24,7 +26,11 @@ public final class MultiBodyQueries implements AutoCloseable {
         if (!NativeLibrary.isDoublePrecision()) {
             throw new IllegalStateException("MultiBody queries require actual double-precision Bullet");
         }
-        requireLive();
+        if (Thread.currentThread() != owner || !space.hasAssignedNativeObject()
+                || !tree.hasAssignedNativeObject() || !space.getMultiBodyList().contains(tree)) {
+            throw new IllegalStateException("Query requires its original live admitted world and tree");
+        }
+        this.linkCount = tree.countConfiguredLinks();
         ArticulationNative.load();
         // Native glue records the actual world-creation thread, independently
         // of this wrapper's owner. Reject binding on an arbitrary caller thread.
@@ -57,6 +63,157 @@ public final class MultiBodyQueries implements AutoCloseable {
 
     /** World velocities at a body's centre of mass, in m/s and rad/s. */
     public record LinkMotion(Vector3d linear, Vector3d angular) {}
+
+    /**
+     * Detached single-JNI kinematics snapshot of the entire tree (base + all links,
+     * plus 1-DOF joint positions and velocities). Pure-Java local point/direction
+     * transforms match {@link #point(Point)} and {@link #direction(int, Vector3d)}.
+     */
+    public static final class TreeKinematics {
+        private static final int STRIDE = 17;
+        private final int numLinks;
+        private final double[] data;
+        private final int jointPosOffset;
+        private final int jointVelOffset;
+
+        private TreeKinematics(int numLinks, double[] data) {
+            this.numLinks = numLinks;
+            this.data = data;
+            this.jointPosOffset = (numLinks + 1) * STRIDE;
+            this.jointVelOffset = this.jointPosOffset + numLinks;
+        }
+
+        public int linkCount() {
+            return numLinks;
+        }
+
+        private int bodyOffset(int link) {
+            if (link < -1 || link >= numLinks) {
+                throw new IllegalArgumentException("Link is outside the configured tree: " + link);
+            }
+            return (link + 1) * STRIDE;
+        }
+
+        public Vector3d position(int link) {
+            int o = bodyOffset(link);
+            return new Vector3d(data[o], data[o + 1], data[o + 2]);
+        }
+
+        public Vector3d pointPosition(int link, Vector3d local) {
+            Objects.requireNonNull(local, "local");
+            int o = bodyOffset(link);
+            if (local.x() == 0.0 && local.y() == 0.0 && local.z() == 0.0) {
+                return new Vector3d(data[o], data[o + 1], data[o + 2]);
+            }
+            double rx = rotateX(data[o + 3], data[o + 4], data[o + 5], data[o + 6], local.x(), local.y(), local.z());
+            double ry = rotateY(data[o + 3], data[o + 4], data[o + 5], data[o + 6], local.x(), local.y(), local.z());
+            double rz = rotateZ(data[o + 3], data[o + 4], data[o + 5], data[o + 6], local.x(), local.y(), local.z());
+            return new Vector3d(data[o] + rx, data[o + 1] + ry, data[o + 2] + rz);
+        }
+
+        public Vector3d direction(int link, Vector3d local) {
+            Objects.requireNonNull(local, "local");
+            int o = bodyOffset(link);
+            double qx = data[o + 3], qy = data[o + 4], qz = data[o + 5], qw = data[o + 6];
+            return new Vector3d(
+                    rotateX(qx, qy, qz, qw, local.x(), local.y(), local.z()),
+                    rotateY(qx, qy, qz, qw, local.x(), local.y(), local.z()),
+                    rotateZ(qx, qy, qz, qw, local.x(), local.y(), local.z()));
+        }
+
+        public PointState point(int link, Vector3d local) {
+            Objects.requireNonNull(local, "local");
+            int o = bodyOffset(link);
+            double px = data[o], py = data[o + 1], pz = data[o + 2];
+            double vx = data[o + 7], vy = data[o + 8], vz = data[o + 9];
+            double wx = data[o + 10], wy = data[o + 11], wz = data[o + 12];
+            if (local.x() != 0.0 || local.y() != 0.0 || local.z() != 0.0) {
+                double qx = data[o + 3], qy = data[o + 4], qz = data[o + 5], qw = data[o + 6];
+                double rx = rotateX(qx, qy, qz, qw, local.x(), local.y(), local.z());
+                double ry = rotateY(qx, qy, qz, qw, local.x(), local.y(), local.z());
+                double rz = rotateZ(qx, qy, qz, qw, local.x(), local.y(), local.z());
+                px += rx;
+                py += ry;
+                pz += rz;
+                vx += wy * rz - wz * ry;
+                vy += wz * rx - wx * rz;
+                vz += wx * ry - wy * rx;
+            }
+            return new PointState(
+                    new Vector3d(px, py, pz),
+                    new Vector3d(vx, vy, vz),
+                    new Vector3d(wx, wy, wz),
+                    data[o + 13],
+                    new Vector3d(data[o + 14], data[o + 15], data[o + 16]));
+        }
+
+        public PointState point(Point point) {
+            Objects.requireNonNull(point, "point");
+            return point(point.link(), point.local());
+        }
+
+        public double jointPosition(int link) {
+            if (link < 0 || link >= numLinks) {
+                throw new IllegalArgumentException("Joint link out of range: " + link);
+            }
+            return data[jointPosOffset + link];
+        }
+
+        public double jointVelocity(int link) {
+            if (link < 0 || link >= numLinks) {
+                throw new IllegalArgumentException("Joint link out of range: " + link);
+            }
+            return data[jointVelOffset + link];
+        }
+
+        public double[] jointPositions() {
+            return Arrays.copyOfRange(data, jointPosOffset, jointPosOffset + numLinks);
+        }
+
+        public double[] jointVelocities() {
+            return Arrays.copyOfRange(data, jointVelOffset, jointVelOffset + numLinks);
+        }
+
+        private static double rotateX(double qx, double qy, double qz, double qw, double vx, double vy, double vz) {
+            double tx = 2.0 * (qy * vz - qz * vy);
+            double ty = 2.0 * (qz * vx - qx * vz);
+            double tz = 2.0 * (qx * vy - qy * vx);
+            return vx + qw * tx + (qy * tz - qz * ty);
+        }
+
+        private static double rotateY(double qx, double qy, double qz, double qw, double vx, double vy, double vz) {
+            double tx = 2.0 * (qy * vz - qz * vy);
+            double ty = 2.0 * (qz * vx - qx * vz);
+            double tz = 2.0 * (qx * vy - qy * vx);
+            return vy + qw * ty + (qz * tx - qx * tz);
+        }
+
+        private static double rotateZ(double qx, double qy, double qz, double qw, double vx, double vy, double vz) {
+            double tx = 2.0 * (qy * vz - qz * vy);
+            double ty = 2.0 * (qz * vx - qx * vz);
+            double tz = 2.0 * (qx * vy - qy * vx);
+            return vz + qw * tz + (qx * ty - qy * tx);
+        }
+    }
+
+    /** Capture the entire tree's poses, velocities, inertias and 1-DOF joint states in one JNI call. */
+    public TreeKinematics kinematics() {
+        requireLive();
+        double[] packed = inspectTreeKinematics(space.nativeId(), tree.nativeId());
+        return new TreeKinematics(linkCount, packed);
+    }
+
+    /** True when Bullet's native Featherstone deactivation has put this tree to sleep. */
+    public boolean isSleeping() {
+        requireLive();
+        return !inspectAwake(space.nativeId(), tree.nativeId());
+    }
+
+    /** Wake this tree and activate its base and all link colliders immediately. */
+    public void wakeUp() {
+        requireLive();
+        wakeUpTree(space.nativeId(), tree.nativeId());
+    }
 
     /** Read the base, then each link in index order, on the world's creation thread. */
     public static List<LinkMotion> linkMotions(MultiBodySpace space, MultiBody tree) {
@@ -203,6 +360,21 @@ public final class MultiBodyQueries implements AutoCloseable {
     }
 
     /**
+     * Joint coordinates indexed by link [0 .. numLinks-1]: m for prismatic, rad for revolute, 0.0 for fixed links.
+     * For a multi-DOF joint only the first component is reported.
+     */
+    public double[] jointPositions() {
+        requireLive();
+        return inspectJointPositions(space.nativeId(), tree.nativeId());
+    }
+
+    /** Joint velocities indexed like {@link #jointPositions()}: m/s or rad/s, 0.0 for fixed links. */
+    public double[] jointVelocities() {
+        requireLive();
+        return inspectJointVelocities(space.nativeId(), tree.nativeId());
+    }
+
+    /**
      * Sum all same-tree loads before applying inverse articulated inertia.
      * Retains cross terms and zero-rank reactions. No impulse is installed.
      */
@@ -232,7 +404,7 @@ public final class MultiBodyQueries implements AutoCloseable {
     private void requirePoint(Point point) {
         requireLive();
         Objects.requireNonNull(point, "point");
-        if (point.link() >= tree.countConfiguredLinks()) {
+        if (point.link() >= linkCount) {
             throw new IllegalArgumentException("Point owner is outside the configured tree");
         }
     }
@@ -241,8 +413,10 @@ public final class MultiBodyQueries implements AutoCloseable {
         if (Thread.currentThread() != owner) {
             throw new IllegalStateException("MultiBody queries belong to their physics thread");
         }
-        if (closed || !space.hasAssignedNativeObject() || !tree.hasAssignedNativeObject()
-                || !space.getMultiBodyList().contains(tree)) {
+        // Native owner_removal.cpp invokes binding.release (this::close) whenever the tree
+        // leaves space, and C++ admitted() also verifies membership; avoid copying the world's
+        // MultiBody list on every query call.
+        if (closed || !space.hasAssignedNativeObject() || !tree.hasAssignedNativeObject()) {
             close();
             throw new IllegalStateException("Query requires its original live admitted world and tree");
         }
@@ -269,9 +443,14 @@ public final class MultiBodyQueries implements AutoCloseable {
         values[offset + 2] = vector.z();
     }
 
+    private static native double[] inspectTreeKinematics(long space, long tree);
+    private static native boolean inspectAwake(long space, long tree);
+    private static native void wakeUpTree(long space, long tree);
     private static native double[] inspectPoint(long space, long tree, int link,
             double x, double y, double z);
     private static native double[] inspectVelocity(long space, long tree);
+    private static native double[] inspectJointPositions(long space, long tree);
+    private static native double[] inspectJointVelocities(long space, long tree);
     private static native double[] inspectLinkMotions(long space, long tree);
     private static native double[] inspectDirection(long space, long tree, int link,
             double x, double y, double z);

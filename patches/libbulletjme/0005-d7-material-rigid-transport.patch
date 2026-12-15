@@ -1,0 +1,21 @@
+# Tier: legacy-d7 (slated for removal in stage N6 once R1 is accepted)
+# Upstream file: src/main/native/bullet3/BulletDynamics/Dynamics/btDiscreteDynamicsWorld.cpp
+# Purpose: Notify MaterialTrialInstall::transportRigidBody before rigid transform integration.
+diff --git a/src/main/native/bullet3/BulletDynamics/Dynamics/btDiscreteDynamicsWorld.cpp b/src/main/native/bullet3/BulletDynamics/Dynamics/btDiscreteDynamicsWorld.cpp
+index a266818..f8bf7d4 100644
+--- a/src/main/native/bullet3/BulletDynamics/Dynamics/btDiscreteDynamicsWorld.cpp
++++ b/src/main/native/bullet3/BulletDynamics/Dynamics/btDiscreteDynamicsWorld.cpp
+@@ -1,3 +1,5 @@
++#include "btDiscreteDynamicsWorld.h"
++#include "material_island_step.h"
+ /*
+ Bullet Continuous Collision Detection and Physics Library
+ Copyright (c) 2003-2009 Erwin Coumans  http://bulletphysics.org
+@@ -1015,6 +1017,7 @@ void btDiscreteDynamicsWorld::integrateTransformsInternal(btRigidBody** bodies,
+ 				}
+ 			}
+ 
++			material_surface::MaterialTrialInstall::transportRigidBody(*body, predictedTrans);
+ 			body->proceedToTransform(predictedTrans);
+ 		}
+ 	}

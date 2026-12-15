@@ -1,0 +1,79 @@
+# Tier: core (Stage W5 / P4 native multithreading for double-precision Featherstone worlds)
+# Upstream files: src/main/native/glue/jmeClasses.cpp,
+#                 src/main/native/glue/jmeMultiBodySpace.cpp
+# Purpose: Replace the hardcoded setNumThreads(2) scheduler limit with hardware-aware
+#          SPARK_PHYSICS_THREADS configuration, instantiate SparkCollisionDispatcherMt
+#          (pure-C++ parallel narrowphase with main-thread JNI callback replay and small-scene
+#          single-threaded bypass), and instantiate SparkMultiBodyDynamicsWorldMt for
+#          double-precision BT_THREADSAFE multibody spaces.
+diff --git a/src/main/native/glue/jmeClasses.cpp b/src/main/native/glue/jmeClasses.cpp
+index bf297bb..e1a8e4b 100644
+--- a/src/main/native/glue/jmeClasses.cpp
++++ b/src/main/native/glue/jmeClasses.cpp
+@@ -36,6 +36,9 @@
+ #include "jmeClasses.h"
+ #include <stdio.h>
+ #include "LinearMath/btThreads.h"
++#if defined(BT_USE_DOUBLE_PRECISION) && BT_THREADSAFE
++#include "multibody_world_mt.h"
++#endif
+ 
+ // public fields
+ 
+@@ -225,9 +228,13 @@ void jmeClasses::initJavaClasses(JNIEnv *pEnv) {
+     }
+ 
+ #if BT_THREADSAFE
++#if defined(BT_USE_DOUBLE_PRECISION)
++    articulation::configureSchedulerThreads();
++#else
+     btITaskScheduler *pScheduler = btGetOpenMPTaskScheduler();
+     pScheduler->setNumThreads(2);
+     btSetTaskScheduler(pScheduler);
++#endif
+ #endif // BT_THREADSAFE
+ 
+     pEnv->GetJavaVM(&vm);
+diff --git a/src/main/native/glue/jmeMultiBodySpace.cpp b/src/main/native/glue/jmeMultiBodySpace.cpp
+index 206219d..0dad8e1 100644
+--- a/src/main/native/glue/jmeMultiBodySpace.cpp
++++ b/src/main/native/glue/jmeMultiBodySpace.cpp
+@@ -35,6 +35,9 @@
+  */
+ #include "jmeMultiBodySpace.h"
+ #include "BulletDynamics/Featherstone/btMultiBodyConstraintSolver.h"
++#if defined(BT_USE_DOUBLE_PRECISION) && BT_THREADSAFE
++#include "multibody_world_mt.h"
++#endif
+ 
+ void jmeMultiBodySpace::
+ createMultiBodySpace(const btVector3& min, const btVector3& max,
+@@ -46,17 +49,28 @@ createMultiBodySpace(const btVector3& min, const btVector3& max,
+     // Use the default collision dispatcher plus GImpact.
+     btCollisionConfiguration * const
+             pCollisionConfiguration = new btDefaultCollisionConfiguration(*pInfo); //dance010
++#if defined(BT_USE_DOUBLE_PRECISION) && BT_THREADSAFE
++    btCollisionDispatcher * const
++            pDispatcher = new articulation::SparkCollisionDispatcherMt(pCollisionConfiguration); //dance008
++#else
+     btCollisionDispatcher * const
+             pDispatcher = new btCollisionDispatcher(pCollisionConfiguration); //dance008
++#endif
+     btGImpactCollisionAlgorithm::registerAlgorithm(pDispatcher);
+ 
+     // For now, use a sequential-impulse solver.
+     btMultiBodyConstraintSolver * const
+             pConstraintSolver = new btMultiBodyConstraintSolver(); //dance006
+ 
++#if defined(BT_USE_DOUBLE_PRECISION) && BT_THREADSAFE
++    // Create the multithreaded Featherstone dynamics world (parallel multi-island solve + FK/ABA/integration).
++    m_pCollisionWorld = new articulation::SparkMultiBodyDynamicsWorldMt(pDispatcher, pBroadphase,
++            pConstraintSolver, pCollisionConfiguration); //dance007
++#else
+     // Create the multibody dynamics world.
+     m_pCollisionWorld = new btMultiBodyDynamicsWorld(pDispatcher, pBroadphase,
+             pConstraintSolver, pCollisionConfiguration); //dance007
++#endif
+ 
+     modify(); // Make the standard modifications.
+ }

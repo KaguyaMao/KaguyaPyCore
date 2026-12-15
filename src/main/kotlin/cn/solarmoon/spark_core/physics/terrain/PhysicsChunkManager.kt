@@ -61,6 +61,7 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
     private val installedPlans = LinkedHashMap<SectionPos, Pair<PhysicsChunkSection, TerrainShapePlan>>()
     private val collisionRetirementQueued = java.util.concurrent.atomic.AtomicBoolean()
     private val desiredActive = AtomicReference<Set<SectionPos>>(emptySet())
+    private val desiredCollisionActive = AtomicReference<Set<SectionPos>>(emptySet())
     /**
      * Regions a consumer asked for explicitly, with the tick they last asked.
      *
@@ -69,8 +70,17 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
      * local mesh and its bodies are masked away from [CollisionGroups.TERRAIN].
      * It still needs the *geometry* of the blocks around it, so it declares the
      * region it needs instead of being visible to the activation query.
+     *
+     * When [requireCollisionBodies] is false, the sections are built, cached and
+     * exposed via [snapshotRegion] / [revisionTokenAt], without forcing native
+     * [CollisionGroups.TERRAIN] rigid bodies to be merged and installed when no
+     * terrain-colliding consumer needs them.
      */
-    private data class RegionRequest(val bounds: AABB, val lastTick: Long)
+    private data class RegionRequest(
+        val bounds: AABB,
+        val lastTick: Long,
+        val requireCollisionBodies: Boolean = true,
+    )
 
     private val regionRequests = ConcurrentHashMap<Long, RegionRequest>()
     private val revisionLock = Any()
@@ -368,12 +378,13 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
      * after [REGION_REQUEST_TTL_TICKS], so a removed vehicle cannot pin sections
      * (and their static bodies) forever.
      */
-    fun requestRegion(requestId: Long, bounds: AABB) {
+    @JvmOverloads
+    fun requestRegion(requestId: Long, bounds: AABB, requireCollisionBodies: Boolean = true) {
         if (!bounds.minX.isFinite() || !bounds.minY.isFinite() || !bounds.minZ.isFinite() ||
             !bounds.maxX.isFinite() || !bounds.maxY.isFinite() || !bounds.maxZ.isFinite()
         ) return
         if (bounds.maxX <= bounds.minX || bounds.maxY <= bounds.minY || bounds.maxZ <= bounds.minZ) return
-        regionRequests[requestId] = RegionRequest(bounds, physicsLevel.mcLevel.gameTime)
+        regionRequests[requestId] = RegionRequest(bounds, physicsLevel.mcLevel.gameTime, requireCollisionBodies)
     }
 
     /** Release one consumer's region immediately; TTL remains a crash-safety net. */
@@ -382,19 +393,26 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
     }
 
     /** Live external region requests, expired ones dropped. */
-    private fun liveRegionRequests(): List<AABB> {
+    private fun liveRegionRequests(): List<RegionRequest> {
         if (regionRequests.isEmpty()) return emptyList()
         val now = physicsLevel.mcLevel.gameTime
         regionRequests.entries.removeIf { now - it.value.lastTick > REGION_REQUEST_TTL_TICKS }
-        return regionRequests.values.map { it.bounds }
+        return regionRequests.values.toList()
     }
 
     /** Number of live external region requests; diagnostics only. */
     fun regionRequestCount(): Int = regionRequests.size
 
     fun tickMainThread(activationBoxes: List<AABB>) {
-        val extra = liveRegionRequests()
-        val activation = if (extra.isEmpty()) activationBoxes else activationBoxes + extra
+        val extraRequests = liveRegionRequests()
+        val extraAllBounds = if (extraRequests.isEmpty()) emptyList() else extraRequests.map { it.bounds }
+        val extraCollisionBounds = if (extraRequests.isEmpty()) {
+            emptyList()
+        } else {
+            extraRequests.filter { it.requireCollisionBodies }.map { it.bounds }
+        }
+        val activation = if (extraAllBounds.isEmpty()) activationBoxes else activationBoxes + extraAllBounds
+        val collisionActivation = if (extraCollisionBounds.isEmpty()) activationBoxes else activationBoxes + extraCollisionBounds
         val sectionsToBuild = HashSet<SectionPos>()
         val sectionsToRetain = HashSet<SectionPos>()
         activation.forEach { box ->
@@ -439,25 +457,33 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
         // entries. A newly requested section is marked dirty when created.
         synchronized(revisionLock) { dirtySections.removeIf { !sections.containsKey(it) } }
 
-        val active = HashSet<SectionPos>()
-        activation.forEach { raw ->
-            val box = raw.inflate(ACTIVATION_PADDING_BLOCKS)
-            val minX = SectionPos.blockToSectionCoord(floor(box.minX).toInt())
-            val maxX = SectionPos.blockToSectionCoord(floor(box.maxX).toInt())
-            val minY = SectionPos.blockToSectionCoord(floor(box.minY).toInt())
-            val maxY = SectionPos.blockToSectionCoord(floor(box.maxY).toInt())
-            val minZ = SectionPos.blockToSectionCoord(floor(box.minZ).toInt())
-            val maxZ = SectionPos.blockToSectionCoord(floor(box.maxZ).toInt())
-            for (x in minX..maxX) for (y in minY..maxY) for (z in minZ..maxZ) {
-                val pos = SectionPos.of(x, y, z)
-                // Include both existing sections and those just created in sectionsToBuild.
-                // This ensures newly created sections are immediately marked as desired-active,
-                // preventing the one-tick delay that caused vehicles to freeze while waiting
-                // for terrain that was already queued for construction.
-                if (sections.containsKey(pos)) active.add(pos)
+        fun collectActiveSections(boxes: List<AABB>): HashSet<SectionPos> {
+            val out = HashSet<SectionPos>()
+            boxes.forEach { raw ->
+                val box = raw.inflate(ACTIVATION_PADDING_BLOCKS)
+                val minX = SectionPos.blockToSectionCoord(floor(box.minX).toInt())
+                val maxX = SectionPos.blockToSectionCoord(floor(box.maxX).toInt())
+                val minY = SectionPos.blockToSectionCoord(floor(box.minY).toInt())
+                val maxY = SectionPos.blockToSectionCoord(floor(box.maxY).toInt())
+                val minZ = SectionPos.blockToSectionCoord(floor(box.minZ).toInt())
+                val maxZ = SectionPos.blockToSectionCoord(floor(box.maxZ).toInt())
+                for (x in minX..maxX) for (y in minY..maxY) for (z in minZ..maxZ) {
+                    val pos = SectionPos.of(x, y, z)
+                    // Include both existing sections and those just created in sectionsToBuild.
+                    if (sections.containsKey(pos)) out.add(pos)
+                }
             }
+            return out
+        }
+
+        val active = collectActiveSections(activation)
+        val collisionActive = if (collisionActivation === activation) {
+            active
+        } else {
+            collectActiveSections(collisionActivation)
         }
         desiredActive.set(active)
+        desiredCollisionActive.set(collisionActive)
 
         // Build collision directly under a newly registered body first. An
         // unordered two-section budget could spend the whole fall building
@@ -537,6 +563,22 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
 
     fun physicsTick(world: PhysicsWorld) = stepCollisionSpace(world)
 
+    /**
+     * The merged terrain boxes currently installed in the collision space that overlap [bounds], with the
+     * revision token of the installed union (plan K4). Physics thread only, between solves, like the
+     * installation itself. World coordinates, metres, double precision; see [InstalledTerrainBoxes].
+     */
+    fun installedBoxes(bounds: AABB): InstalledTerrainBoxes {
+        physicsLevel.assertPhysicsThread()
+        return InstalledTerrainBoxes(collisionCache.overlapping(bounds), collisionCache.revision)
+    }
+
+    /** Exact installed bounds in world metres for a cache-owned collider, on the physics thread. */
+    fun installedBoxFor(body: PhysicsCollisionObject): ExactTerrainBox? {
+        physicsLevel.assertPhysicsThread()
+        return collisionCache.boxFor(body)
+    }
+
     internal fun stepCollisionSpace(world: PhysicsSpace) {
         physicsLevel.assertPhysicsThread()
         val pending = LinkedHashMap<SectionPos, TerrainShapePlan>()
@@ -559,13 +601,21 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
         reconcileCollision(world, pending)
     }
 
-    private fun reconcileCollision(world: PhysicsSpace, pending: Map<SectionPos, TerrainShapePlan> = emptyMap()) =
+    private fun reconcileCollision(world: PhysicsSpace, pending: Map<SectionPos, TerrainShapePlan> = emptyMap()) {
+        // 阶段 1（短锁）：抓取本轮已就绪计划与期望激活集合，立即释放 revisionLock，
+        // 避免长耗时几何合并或 Bullet 刚体操作阻塞游戏线程的 onBlockChanged / snapshotRegion。
+        val next: LinkedHashMap<SectionPos, Pair<PhysicsChunkSection, TerrainShapePlan>>
+        val accepted: ArrayList<Pair<PhysicsChunkSection, TerrainShapePlan>>
+        val desired: Set<SectionPos>
+        val desiredCollision: Set<SectionPos>
+        val activeCollisionPlans: List<TerrainShapePlan>
+        val sourceRevisions: Map<SectionPos, Long>
         synchronized(revisionLock) {
-            val next = LinkedHashMap(installedPlans.filter { (pos, entry) ->
+            next = LinkedHashMap(installedPlans.filter { (pos, entry) ->
                 sections[pos] === entry.first && entry.first.appliedRevision == entry.second.revision &&
                     entry.first.appliedSnapshot != null
             })
-            val accepted = ArrayList<Pair<PhysicsChunkSection, TerrainShapePlan>>()
+            accepted = ArrayList()
             for ((pos, plan) in pending) {
                 val section = sections[pos] ?: continue
                 if (section.revision.get() != plan.revision || pos in dirtySections) {
@@ -580,46 +630,79 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
                 next[pos] = section to plan
                 accepted += section to plan
             }
-            val desired = desiredActive.get()
-            val activePlans = next.filterKeys { it in desired }.values.map { it.second }
-            val sourceRevisions = activePlans.associate { it.sectionPos to it.revision }
-            if (sourceRevisions != collisionCache.sources) {
-                try {
-                    collisionCache.replace(
-                        activePlans,
-                        configure = { body ->
-                            body.name = "terrain_${body.nativeId()}"
-                            body.owner = collisionHost
-                            body.collisionGroup = CollisionGroups.TERRAIN
-                            body.setCollideWithGroups(CollisionGroups.NONE)
-                        },
-                        add = world::addCollisionObject,
-                        discard = { discardBody(world, it) },
-                        doublePrecision = world is MultiBodySpace,
-                    )
-                } catch (error: Throwable) {
-                    accepted.forEach { (section, _) -> clearInFlight(section) }
-                    markDirty(accepted.map { it.first.sectionPos }.toSet())
-                    throw error
-                }
-                peakBoxBodies = maxOf(peakBoxBodies, collisionCache.size)
-                peakActiveBoxBodies = maxOf(peakActiveBoxBodies, collisionCache.size)
+            desired = desiredActive.get()
+            desiredCollision = desiredCollisionActive.get()
+            activeCollisionPlans = next.filterKeys { it in desiredCollision }.values.map { it.second }
+            sourceRevisions = activeCollisionPlans.associate { it.sectionPos to it.revision }
+        }
+
+        // 阶段 2（完全无锁，物理线程安全点）：执行局部增量连通分量合并，并仅增删发生变化的原生刚体。
+        if (sourceRevisions != collisionCache.sources) {
+            val prepared = try {
+                collisionCache.prepare(activeCollisionPlans)
+            } catch (error: Throwable) {
+                accepted.forEach { (section, _) -> clearInFlight(section) }
+                markDirty(accepted.map { it.first.sectionPos }.toSet())
+                throw error
             }
-            installedPlans.clear()
-            installedPlans.putAll(next)
+            try {
+                collisionCache.commit(
+                    prepared = prepared,
+                    configure = { body ->
+                        body.name = "terrain_${body.nativeId()}"
+                        body.owner = collisionHost
+                        body.collisionGroup = CollisionGroups.TERRAIN
+                        body.setCollideWithGroups(CollisionGroups.NONE)
+                    },
+                    add = world::addCollisionObject,
+                    discard = { discardBody(world, it) },
+                    doublePrecision = world is MultiBodySpace,
+                )
+            } catch (error: Throwable) {
+                accepted.forEach { (section, _) -> clearInFlight(section) }
+                markDirty(accepted.map { it.first.sectionPos }.toSet())
+                throw error
+            }
+            peakBoxBodies = maxOf(peakBoxBodies, collisionCache.size)
+            peakActiveBoxBodies = maxOf(peakActiveBoxBodies, collisionCache.size)
+        }
+
+        // 阶段 3（短锁）：核对无锁计算期间的版本新鲜度，仅提交仍然有效的区段状态，过期区段交由下一轮重建。
+        synchronized(revisionLock) {
+            val committed = LinkedHashMap<SectionPos, Pair<PhysicsChunkSection, TerrainShapePlan>>(next.size)
+            for ((pos, entry) in next) {
+                val (section, plan) = entry
+                if (sections[pos] !== section) continue
+                committed[pos] = entry
+            }
             for ((section, plan) in accepted) {
+                val pos = section.sectionPos
+                if (sections[pos] !== section) {
+                    clearInFlight(section)
+                    continue
+                }
+                val stillFresh = section.revision.get() == plan.revision && pos !in dirtySections
+                if (!stillFresh) {
+                    // 无锁计算期间发生了新方块编辑：不覆盖为旧 revision，保留旧有效地形并让下次 tick 重建
+                    clearInFlight(section)
+                    continue
+                }
                 check(section.installedSnapshot(plan.revision) != null)
                 section.appliedRevision = plan.revision
-                dirtySections.remove(section.sectionPos)
+                dirtySections.remove(pos)
                 clearInFlight(section)
-                if (remainingRebuildTraces > 0 && traceAllows(section.sectionPos)) {
+                if (remainingRebuildTraces > 0 && traceAllows(pos)) {
                     remainingRebuildTraces--
                     SparkCore.LOGGER.info("[terrain-rebuild] apply {} boxes={} revision={}",
-                        section.sectionPos, plan.boxes.size, plan.revision)
+                        pos, plan.boxes.size, plan.revision)
                 }
             }
-            sections.values.forEach { it.active = it.sectionPos in desired }
+            installedPlans.clear()
+            installedPlans.putAll(committed)
+            val latestDesired = desiredActive.get()
+            sections.values.forEach { it.active = it.sectionPos in latestDesired }
         }
+    }
 
     private fun flushNetworkUpdates() {
         if (physicsLevel.mcLevel.isClientSide || networkDirtySections.isEmpty()) return
@@ -717,6 +800,8 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
             "peakBoxBodies=$peakBoxBodies, peakActiveBoxBodies=$peakActiveBoxBodies, " +
             "cacheHit=${"%.2f".format(java.util.Locale.ROOT, hitRate)}%, rebuilds=${rebuilds.get()}, " +
             "unchangedCollisions=${unchangedCollisions.get()}, " +
-        "buildMs=${buildNanos.get() / 1_000_000}, queue=${dirtySections.size + readyPlans.size}, stale=${stalePlans.get()}"
+            "incMerges=${collisionCache.incrementalUpdates}, fullMerges=${collisionCache.fullUpdates}, " +
+            "incFallbacks=${collisionCache.fallbackFullUpdates}, geomSkips=${collisionCache.unchangedGeometrySkips}, " +
+            "buildMs=${buildNanos.get() / 1_000_000}, queue=${dirtySections.size + readyPlans.size}, stale=${stalePlans.get()}"
     }
 }

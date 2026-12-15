@@ -22,12 +22,15 @@ description: Maintain KaguyaPyCore's thread-safe Bullet API, generic dynamic Tra
   物理线程创建、修改、加入、移除和销毁。
 - 保持每 Level 一个物理线程、60 Hz、每 MC tick 三子步、单飞帧和不可变快照；不创建第二套
   全局物理世界或调度器。
+- 通用求解细分不得加快基础时钟：tickCount 保持 60 Hz，stepSeconds 对应每个原生 update；
+  力、接触和快照回调逐 update 执行，世界迭代统一请求，关闭时释放 owner 请求。见 `docs/SOLVER_CONTRACT.md`。
 - 只提供通用 Bullet 能力：body/shape/joint、TrackRun、快照和插值。
 - 不实现车辆高度场、`LocalHeightField`、`TerrainSupportField`、`SUPPORT_PAIR`、
   `HEIGHT_FIELD`、`SLOPE`、`RUN_BLOCKS`、台阶辅助、车型驱动或渲染。
 - 不把 SBW 车型、轮骨骼、物理节距、可见链节、Geckolib/Bedrock 或 Minecraft 模型放进核心库。
 - 不把 Minecraft `Level`、`Chunk`、`BlockState` 或车型对象放进 worker 数据。
 - 不依赖已撤销的探针、楔面或高度场接口。
+- 实体仅显式准入 `PhysicsVehicle` 载具及组件；普通实体不创建代理、不采集姿态或调度。
 
 ## 实施顺序
 
@@ -41,7 +44,8 @@ description: Maintain KaguyaPyCore's thread-safe Bullet API, generic dynamic Tra
 ## 地形
 
 - 保留 `SectionSnapshot` -> `TerrainShapePlan` -> 静态 AABB 刚体。
-- 保留完整方块合并和非完整方块多 AABB。
+- 完整和非完整方块均按原始边界做精确并集合并，不填孔、不取整；跨区段合并盒统一持有
+  所有来源 revision，编辑/卸载在两次求解之间重规划，同几何复用刚体。
 - 不生成车辆高度场、楔面或支撑对。
 - 不把台阶段策略带入核心库。
 

@@ -57,6 +57,8 @@ class SpanHull {
     };
 
 public:
+    // The generation frame of the installed hull, in carrier-local coordinates.
+    const std::optional<SpanFrame>& installedFrame() const { return installed; }
     btScalar sectionRadius() const { return std::hypot(halfHeight, halfWidth); }
     btScalar sectionHalfHeight() const { return halfHeight; }
     btScalar sectionHalfWidth() const { return halfWidth; }
@@ -135,6 +137,8 @@ private:
         }
     };
 
+public:
+    // Eight collision vertices expressed in the supplied material frame.
     std::array<btVector3, 8> vertices(const SpanFrame& frame) const {
         std::array<btVector3, 8> points;
         size_t index = 0;
@@ -150,6 +154,7 @@ private:
         return points;
     }
 
+private:
     Plan prepare(btCollisionWorld& world, const std::vector<const btCollisionObject*>* transferredSupports = nullptr) {
         const auto frame = transferredSupports ? preflight(world, *carrier.m_multiBody, *transferredSupports) :
                                                  preflight(world, *carrier.m_multiBody);

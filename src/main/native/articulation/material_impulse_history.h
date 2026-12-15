@@ -25,6 +25,15 @@ struct MaterialImpulse {
     btScalar closingSpeed = 0;
 };
 
+// Identity of one record in a solve's own output: the manifold point it was read from and its index in
+// the observation's output. Valid only while the solving world keeps that manifold point, so a detached
+// trial can map its solved points back to their records; it never travels with the
+// values, which stay detached.
+struct MaterialImpulseSource {
+    const btManifoldPoint* point;
+    size_t record;
+};
+
 // Publish a view of a committed phase result during the live world's
 // post-tick. The transaction owns the samples and restores the scope on exit.
 class InstalledPhaseContacts {
@@ -98,6 +107,8 @@ public:
     struct Observation {
         const btMultiBody* tree;
         std::vector<MaterialImpulse>* output;
+        // Optional: receives the identity of every record appended to `output` during this scope.
+        std::vector<MaterialImpulseSource>* sources = nullptr;
     };
 
 private:
@@ -107,25 +118,31 @@ private:
     const Observation* observations;
     size_t count;
 
-    static std::vector<MaterialImpulse>* destination(const btMultiBody* tree) {
+    static const Observation* observation(const btMultiBody* tree) {
         if (!current || !tree) {
             return nullptr;
         }
         for (size_t i = 0; i < current->count; ++i) {
             const auto& observe = current->observations[i];
             if (observe.tree == tree) {
-                return observe.output;
+                return &observe;
             }
         }
         return nullptr;
     }
 
+    static std::vector<MaterialImpulse>* destination(const btMultiBody* tree) {
+        const auto* observe = observation(tree);
+        return observe ? observe->output : nullptr;
+    }
+
     static void append(btMultiBody* tree, int link, bool first, const btManifoldPoint& point,
                        const btVector3& normalImpulse, const btVector3& frictionImpulse) {
-        auto* output = destination(tree);
-        if (!output) {
+        const auto* observe = observation(tree);
+        if (!observe || !observe->output) {
             return;
         }
+        auto* output = observe->output;
         const auto* map = ContactCollider::lookup(*tree, link);
         if (!map) {
             return;
@@ -134,9 +151,14 @@ private:
         const auto& b = point.getPositionWorldOnB();
         const auto& materialPoint = first ? a : b;
         const auto frame = map->frame(*tree, btTransform::getIdentity());
-        output->push_back({link, frame.locate(materialPoint), materialPoint, first ? b : a,
+        const auto* stored = lookupWitnessCoordinates(point, first ? 0 : 1);
+        const auto located = stored ? *stored : frame.locate(materialPoint);
+        output->push_back({link, located, materialPoint, first ? b : a,
                            first ? point.m_normalWorldOnB : -point.m_normalWorldOnB,
                            normalImpulse, frictionImpulse, point.getDistance(), point.m_combinedFriction});
+        if (observe->sources) {
+            observe->sources->push_back({&point, output->size() - 1});
+        }
     }
 
 public:

@@ -2,6 +2,10 @@
 
 状态：首次迁移范围已实现并通过自动化验证；下游履带物理支持按 MCSP 风格架构重新规划。
 
+2026-11-01：`1.20.1-1.4.4-solver-contract` 恢复下游已消费但未同步的 owner 求解细分/世界迭代
+请求、真实 `stepSeconds` 和双切向摩擦行。Core JVM/native 164 项与真实 Level GameTest 18 项通过。
+完整契约见 `docs/SOLVER_CONTRACT.md`；新制品仍需下游复核，不构成车型通过。
+
 ## 目标和约束
 
 - 模组 ID 保持 `spark_core`，Java 17，官方 1.20.1 mappings。

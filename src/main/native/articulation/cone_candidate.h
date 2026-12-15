@@ -1,6 +1,7 @@
 // Experimental dense candidate-only Coulomb solve. No body state is changed.
 #pragma once
 #include "projected_contact_response.h"
+#include "sticking_affine.h"
 #include <array>
 #include <vector>
 #include <cmath>
@@ -130,14 +131,22 @@ inline bool cholesky(std::vector<double> matrix, const std::vector<double>& rhs,
 
 // Project with row errors from the original response and the current impulse.
 // Callers that already evaluated those rows can supply their saved results.
+// scalarResidual, when given, receives the largest row residual (m/s) over every row that is not one of a disk's two
+// tangential rows (independent scalar rows and disk normals), from this same projection (Codex review 0411); it is
+// infinite whenever the residual itself is.
 template <typename RowError>
 inline double projectedResidual(const std::vector<double>& matrix,
                                 const std::vector<double>& lower, const std::vector<double>& upper,
                                 const std::vector<Disk>& disks, const std::vector<double>& x,
-                                RowError rowError) {
+                                RowError rowError, size_t* worstRow = nullptr,
+                                std::vector<double>* rowSpeeds = nullptr, double* scalarResidual = nullptr) {
     const size_t n = x.size();
     std::vector<double> r(n), projected(n), step(n);
     double error = 0;
+    double scalarError = 0;
+    if (scalarResidual) {
+        *scalarResidual = std::numeric_limits<double>::infinity();
+    }
     std::vector<bool> tangent(n, false);
     for (const auto& disk : disks) {
         tangent[disk.first] = tangent[disk.second] = true;
@@ -163,15 +172,31 @@ inline double projectedResidual(const std::vector<double>& matrix,
         projected[a] = u * scale;
         projected[b] = v * scale;
     }
+    if (rowSpeeds) {
+        // The row speeds A x - b computed above, for a caller that also needs them.
+        *rowSpeeds = r;
+    }
     for (size_t i = 0; i < n; ++i) {
-        error = std::max(error, std::abs(x[i] - projected[i]) / step[i]);
+        const double rowResidual = std::abs(x[i] - projected[i]) / step[i];
+        // The first row attaining the maximum, when the caller asks which row dominates.
+        if (worstRow && rowResidual > error) {
+            *worstRow = i;
+        }
+        error = std::max(error, rowResidual);
+        if (scalarResidual && !tangent[i]) {
+            scalarError = std::max(scalarError, rowResidual);
+        }
+    }
+    if (scalarResidual) {
+        *scalarResidual = scalarError;
     }
     return error;
 }
 
 inline double residual(const std::vector<double>& matrix, const std::vector<double>& rhs,
                        const std::vector<double>& lower, const std::vector<double>& upper,
-                       const std::vector<Disk>& disks, const std::vector<double>& x) {
+                       const std::vector<Disk>& disks, const std::vector<double>& x, size_t* worstRow = nullptr,
+                       std::vector<double>* rowSpeeds = nullptr, double* scalarResidual = nullptr) {
     const size_t n = x.size();
     const auto rowError = [&](size_t row) {
         double error = -rhs[row];
@@ -180,7 +205,7 @@ inline double residual(const std::vector<double>& matrix, const std::vector<doub
         }
         return error;
     };
-    return projectedResidual(matrix, lower, upper, disks, x, rowError);
+    return projectedResidual(matrix, lower, upper, disks, x, rowError, worstRow, rowSpeeds, scalarResidual);
 }
 
 inline bool validate(const std::vector<double>& matrix, const std::vector<double>& rhs,
@@ -321,7 +346,8 @@ inline bool projectedContactCorrection(const std::vector<double>& matrix, const 
                                        const std::vector<double>& upper, const std::vector<Disk>& disks,
                                        const std::vector<double>& impulses, const std::vector<double>& speed,
                                        const std::vector<std::pair<size_t, double>>& fixedScalarImpulses,
-                                       const ProjectedContactResponse* projection, std::vector<double>& step) {
+                                       const ProjectedContactResponse* projection, bool rankRevealing,
+                                       std::vector<double>& step) {
     const size_t count = rhs.size();
     const size_t width = projection ? projection->dimension() : count;
     const size_t stride = projection ? width + 1 : width;
@@ -472,7 +498,28 @@ inline bool projectedContactCorrection(const std::vector<double>& matrix, const 
         const double shifted = projection ? defect[projection->originalRow(row)] + entries[width] : defect[row];
         targets[row] = -shifted / scale;
     }
-    if (!articulation::solveDenseLinear(std::move(system), std::move(targets), step)) {
+    if (rankRevealing) {
+        // Zero change in the null space keeps an arbitrary contact load
+        // exchange out of this candidate correction. The equations are
+        // row-scaled above, so the rank cutoff is dimensionless.
+        std::vector<std::vector<double>> equations(width);
+        for (size_t row = 0; row < width; ++row) {
+            const auto first = system.begin() + row * width;
+            equations[row].assign(first, first + width);
+        }
+        std::vector<std::vector<double>> basis;
+        std::vector<double> coordinates;
+        if (!articulation_contact::fitStickingAffineSpace(equations, targets, width, basis, coordinates,
+                                                          std::numeric_limits<double>::epsilon())) {
+            return false;
+        }
+        step.assign(width, 0);
+        for (size_t axis = 0; axis < coordinates.size(); ++axis) {
+            for (size_t column = 0; column < width; ++column) {
+                step[column] += basis[axis][column] * coordinates[axis];
+            }
+        }
+    } else if (!articulation::solveDenseLinear(std::move(system), std::move(targets), step)) {
         return false;
     }
     return !projection || projection->recover(step, speed);
@@ -483,7 +530,7 @@ inline bool projectedContactCorrection(const std::vector<double>& matrix, const 
 inline bool boundedProjectedContact(const std::vector<double>& matrix, const std::vector<double>& rhs,
                                     const std::vector<double>& lower, const std::vector<double>& upper,
                                     const std::vector<Disk>& disks, std::vector<double>& impulses,
-                                    int budget, int& sweeps) {
+                                    int budget, int& sweeps, bool rankRevealing = false) {
     const size_t count = rhs.size();
     std::vector<bool> contactRow(count, false);
     for (const auto& disk : disks) {
@@ -552,7 +599,7 @@ inline bool boundedProjectedContact(const std::vector<double>& matrix, const std
         // correction fails, solve them again from the same iterate and budget.
         const auto solve = [&](const ProjectedContactResponse* response) {
             return projectedContactCorrection(matrix, rhs, upper, disks, impulses, speed,
-                                              fixedScalarImpulses, response, step);
+                                              fixedScalarImpulses, response, rankRevealing, step);
         };
         const bool reduced = sweeps > 1 && projection.prepare(freeRows, speed) && solve(&projection);
         if (!reduced && !solve(nullptr)) {
@@ -566,6 +613,14 @@ inline bool boundedProjectedContact(const std::vector<double>& matrix, const std
         const double error = projectedResidual(matrix, lower, upper, disks, impulses,
                                                [&](size_t row) { return speed[row]; });
         if (error <= 1e-10) {
+            if (rankRevealing) {
+                // An otherwise converged correction can leave a unilateral
+                // impulse just outside its interval by roundoff. Validate the
+                // clamped candidate again against every original equation.
+                for (size_t row = 0; row < count; ++row) {
+                    impulses[row] = std::clamp(impulses[row], lower[row], upper[row]);
+                }
+            }
             if (validate(matrix, rhs, lower, upper, disks, impulses)) {
                 return true;
             }

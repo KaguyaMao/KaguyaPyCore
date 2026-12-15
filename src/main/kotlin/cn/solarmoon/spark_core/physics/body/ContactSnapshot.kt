@@ -7,6 +7,7 @@ import com.jme3.bullet.collision.ManifoldPoints
 import com.jme3.bullet.collision.PhysicsCollisionObject
 import com.jme3.bullet.objects.PhysicsRigidBody
 import com.jme3.math.Vector3f
+import com.simsilica.mathd.Vec3d
 import net.minecraft.world.phys.Vec3
 
 /**
@@ -32,6 +33,13 @@ data class ContactSnapshot(
     val physicsFrame: Long = 0L,
     val substepStamp: SubstepStamp? = null,
 )
+
+/**
+ * Loads and initializes this file's class (the contact snapshot functions) when a world is created, so the first
+ * contact of a physics step does not load it (SBW 99A: 96.2 ms inside the first loaded 60 Hz step, physics thread
+ * sleeping while the class loaded; Cage exchange 0460).
+ */
+internal fun preloadContactSnapshots() = Unit
 
 internal fun snapshotContact(
     space: PhysicsSpace,
@@ -89,6 +97,83 @@ internal fun snapshotContact(
     )
 }
 
+/**
+ * Publish resolved contact events to [bodyA] and/or [bodyB] with a single double-precision
+ * JNI read on [MultiBodySpace] (instead of 2x readDoubleManifoldPoint + 2x getPositionWorldOn*Dp).
+ */
+internal fun dispatchResolvedContactPoint(
+    space: PhysicsSpace,
+    pointId: Long,
+    bodyA: PhysicsCollisionObject,
+    bodyB: PhysicsCollisionObject,
+    wantsA: Boolean,
+    wantsB: Boolean,
+    physicsFrame: Long,
+    substepStamp: SubstepStamp?,
+) {
+    if (space is MultiBodySpace) {
+        val values = readDoubleManifoldPointBoth(pointId)
+        val posA = Vec3(values[0], values[1], values[2])
+        val posB = Vec3(values[3], values[4], values[5])
+        val normalOnA = Vec3(values[6], values[7], values[8])
+        val impulseOnA = Vec3(values[9], values[10], values[11])
+        val normalImpulse = values[12].toFloat()
+        val idA = bodyA.bodyId
+        val idB = bodyB.bodyId
+        if (wantsA) {
+            val relativeA = rigidPointVelocityDp(bodyB, posA).subtract(rigidPointVelocityDp(bodyA, posA))
+            val snapA = ContactSnapshot(
+                posA, normalOnA, impulseOnA, relativeA.dot(normalOnA).coerceAtLeast(0.0), normalImpulse,
+                idA, idB, physicsFrame, substepStamp,
+            )
+            bodyA.triggerBodyEvent(PhysicsBodyEvent.ResolvedContact(bodyA, bodyB, snapA, posB))
+        }
+        if (wantsB) {
+            val normalOnB = normalOnA.scale(-1.0)
+            val impulseOnB = impulseOnA.scale(-1.0)
+            val relativeB = rigidPointVelocityDp(bodyA, posB).subtract(rigidPointVelocityDp(bodyB, posB))
+            val snapB = ContactSnapshot(
+                posB, normalOnB, impulseOnB, relativeB.dot(normalOnB).coerceAtLeast(0.0), normalImpulse,
+                idB, idA, physicsFrame, substepStamp,
+            )
+            bodyB.triggerBodyEvent(PhysicsBodyEvent.ResolvedContact(bodyB, bodyA, snapB, posA))
+        }
+        return
+    }
+    if (wantsA) {
+        bodyA.triggerBodyEvent(snapshotResolvedContact(space, pointId, 0, bodyA, bodyB, physicsFrame, substepStamp))
+    }
+    if (wantsB) {
+        bodyB.triggerBodyEvent(snapshotResolvedContact(space, pointId, 1, bodyB, bodyA, physicsFrame, substepStamp))
+    }
+}
+
+/** Copy both witnesses while the solved manifold point is valid on the physics thread. */
+internal fun snapshotResolvedContact(
+    space: PhysicsSpace,
+    id: Long,
+    index: Int,
+    self: PhysicsCollisionObject,
+    other: PhysicsCollisionObject,
+    physicsFrame: Long,
+    substepStamp: SubstepStamp?,
+): PhysicsBodyEvent.ResolvedContact {
+    val snapshot = snapshotContact(space, id, index, self, other, physicsFrame, substepStamp)
+    val otherPoint = if (space is MultiBodySpace) {
+        val point = Vec3d()
+        if (index == 0) {
+            ManifoldPoints.getPositionWorldOnBDp(id, point)
+        } else {
+            ManifoldPoints.getPositionWorldOnADp(id, point)
+        }
+        Vec3(point.x, point.y, point.z)
+    } else {
+        val point = ManifoldPoint(id, 1 - index).positionWorld()
+        Vec3(point.x.toDouble(), point.y.toDouble(), point.z.toDouble())
+    }
+    return PhysicsBodyEvent.ResolvedContact(self, other, snapshot, otherPoint)
+}
+
 private fun rigidPointVelocityDp(body: PhysicsCollisionObject, point: Vec3): Vec3 {
     if (body !is PhysicsRigidBody || !body.isDynamic) return Vec3.ZERO
     val origin = body.getPhysicsLocationDp(null)
@@ -100,3 +185,4 @@ private fun rigidPointVelocityDp(body: PhysicsCollisionObject, point: Vec3): Vec
 
 /** Borrowed callback point. The opt-in Level has already loaded the double query library. */
 private external fun readDoubleManifoldPoint(id: Long, first: Boolean): DoubleArray
+private external fun readDoubleManifoldPointBoth(id: Long): DoubleArray

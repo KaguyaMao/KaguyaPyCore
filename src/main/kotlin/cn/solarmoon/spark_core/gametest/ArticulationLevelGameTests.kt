@@ -11,6 +11,7 @@ import cn.solarmoon.spark_core.physics.articulation.Rotation3d
 import cn.solarmoon.spark_core.physics.articulation.Vector3d
 import cn.solarmoon.spark_core.physics.body.CollisionGroups
 import cn.solarmoon.spark_core.physics.body.ContactSnapshot
+import cn.solarmoon.spark_core.physics.body.PhysicsBodyEvent
 import cn.solarmoon.spark_core.physics.body.bodyId
 import cn.solarmoon.spark_core.physics.body.onResolvedContact
 import cn.solarmoon.spark_core.physics.level.PhysicsLevel
@@ -1398,6 +1399,75 @@ object ArticulationLevelGameTests {
             .thenSucceed()
     }
 
+    @JvmStatic
+    @GameTest(template = "empty", batch = "articulation_manifold_witnesses", timeoutTicks = 160)
+    fun ordinaryManifoldPublishesBothDoubleWitnesses(helper: GameTestHelper) {
+        val physics = SparkPhysics.get(helper.level)
+        val floorHeight = helper.absolutePos(BlockPos.ZERO).y + 8.0
+        val centreX = 1_048_576.0 + 1.0 / 16.0
+        val halfWidth = .375
+        val halfHeight = .125
+        // Start with a known normal separation between the two witnesses. The dyadic X
+        // offset is smaller than the Float spacing at this location.
+        val overlap = 1.0 / 256.0
+        val checked = CompletableFuture<Unit>()
+        val retired = CompletableFuture<Unit>()
+        val installed = physics.submitTask("admit an ordinary double manifold fixture", PPhase.FRAME_PRE) {
+            val space = physics.physicsSpace() as MultiBodySpace
+            val floor = PhysicsRigidBody(ExactBoxShape(Vector3d(2.0, .5, 2.0)), 0f)
+            floor.setPhysicsLocationDp(Vec3d(centreX, floorHeight - .5, .5))
+            floor.collisionGroup = CollisionGroups.TERRAIN
+            floor.setCollideWithGroups(CollisionGroups.NONE)
+            val plate = PhysicsRigidBody(ExactBoxShape(Vector3d(halfWidth, halfHeight, .25)), 2f)
+            plate.setPhysicsLocationDp(Vec3d(centreX, floorHeight + halfHeight - overlap, .5))
+            plate.collisionGroup = CollisionGroups.PHYSICS_BODY
+            plate.setCollideWithGroups(CollisionGroups.TERRAIN)
+            val onPlate = ArrayList<PhysicsBodyEvent.ResolvedContact>()
+            val onFloor = ArrayList<PhysicsBodyEvent.ResolvedContact>()
+            val plateListener = plate.onResolvedContact { if (it.other === floor) onPlate.add(it) }
+            val floorListener = floor.onResolvedContact { if (it.other === plate) onFloor.add(it) }
+            physics.addBody(floor).join()
+            physics.addBody(plate).join()
+            observeStep(physics, checked) {
+                try {
+                    val stamp = requireNotNull(physics.substepStamp)
+                    check(stamp.dtSeconds == 1.0 / 60 && stamp.subdivisions == 1 && space.solverInfo.numIterations() == 20)
+                    check(onPlate.isNotEmpty() && onPlate.size == onFloor.size)
+                    for ((plateContact, floorContact) in onPlate.zip(onFloor)) {
+                        val platePoint = plateContact.snapshot.point
+                        val floorPoint = floorContact.snapshot.point
+                        check(plateContact.snapshot.substepStamp == stamp && floorContact.snapshot.substepStamp == stamp)
+                        check(plateContact.otherPoint == floorPoint && floorContact.otherPoint == platePoint)
+                        check(abs(floorPoint.y - floorHeight) < 1e-12 && abs(floorPoint.y - platePoint.y - overlap) < 1e-12)
+                        check(abs(abs(platePoint.x - centreX) - halfWidth) < 1e-9) { "Lost double witness: $platePoint" }
+                    }
+                } finally {
+                    physics.submitTask("retire the ordinary manifold fixture", PPhase.FRAME_PRE) {
+                        retired.completeWith {
+                            plateListener.dispose()
+                            floorListener.dispose()
+                            physics.removeBody(plate).join()
+                            physics.removeBody(floor).join()
+                        }
+                    }.exceptionally {
+                        retired.completeExceptionally(it)
+                        Unit
+                    }
+                }
+            }
+        }
+        helper.startSequence()
+            .thenWaitUntil {
+                helper.assertTrue(installed.isCompletedExceptionally || retired.isDone, "Ordinary manifold observation and retirement finished")
+            }
+            .thenExecute {
+                installed.join()
+                checked.join()
+                retired.join()
+            }
+            .thenSucceed()
+    }
+
     private class RidgePublicationFixture(
         private val physics: PhysicsLevel,
         private val space: MultiBodySpace,
@@ -1414,8 +1484,8 @@ object ArticulationLevelGameTests {
         private val fold = MultiBodyQueries.Point(1, RidgeHandoffScene.FOLD)
         private val query: MultiBodyQueries
         private val pair: MaterialSpanShape.FoldPair
-        private val onMaterial = List(2) { ArrayList<ContactSnapshot>() }
-        private val onTerrain = List(2) { ArrayList<ContactSnapshot>() }
+        private val onMaterial = List(2) { ArrayList<PhysicsBodyEvent.ResolvedContact>() }
+        private val onTerrain = List(2) { ArrayList<PhysicsBodyEvent.ResolvedContact>() }
         private val subscriptions: List<Subscription>
 
         init {
@@ -1433,10 +1503,10 @@ object ArticulationLevelGameTests {
             subscriptions = carriers.indices.flatMap { i ->
                 listOf(
                     carriers[i].onResolvedContact {
-                        if (it.other === supports[i]) onMaterial[i].add(it.snapshot)
+                        if (it.other === supports[i]) onMaterial[i].add(it)
                     },
                     supports[i].onResolvedContact {
-                        if (it.other === carriers[i]) onTerrain[i].add(it.snapshot)
+                        if (it.other === carriers[i]) onTerrain[i].add(it)
                     },
                 )
             }
@@ -1451,7 +1521,7 @@ object ArticulationLevelGameTests {
                 "Ridge trajectory deflection=$deflection outgoing gap=$oldGap incoming gap=$nextGap"
             }
             val expected = listOf(.14047940280725, 13.8568772223546)
-            val reactions = onMaterial.map { points -> points.sumOf { it.impulse.dot(it.normal) } }
+            val reactions = onMaterial.map { samples -> samples.sumOf { it.snapshot.impulse.dot(it.snapshot.normal) } }
             check(reactions.zip(expected).all { (actual, reference) -> abs(actual - reference) < 1e-6 }) {
                 "Resolved ridge normal impulses expected=$expected actual=$reactions"
             }
@@ -1459,9 +1529,14 @@ object ArticulationLevelGameTests {
                 val action = onMaterial[i]
                 val reaction = onTerrain[i]
                 check(action.size == reaction.size && action.isNotEmpty())
-                check((action + reaction).all { it.substepStamp == stamp })
-                val net = (action + reaction).fold(net.minecraft.world.phys.Vec3.ZERO) { sum, point ->
-                    sum.add(point.impulse)
+                check((action + reaction).all { it.snapshot.substepStamp == stamp })
+                for ((a, b) in action.zip(reaction)) {
+                    check(a.otherPoint == b.snapshot.point && b.otherPoint == a.snapshot.point) {
+                        "Ridge $i witnesses were not reciprocal: $a $b"
+                    }
+                }
+                val net = (action + reaction).fold(Vec3.ZERO) { sum, event ->
+                    sum.add(event.snapshot.impulse)
                 }
                 check(net.length() < 1e-10) { "Ridge $i action plus reaction is $net" }
             }

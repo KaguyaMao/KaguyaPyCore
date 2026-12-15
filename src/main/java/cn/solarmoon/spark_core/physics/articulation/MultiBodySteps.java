@@ -9,6 +9,13 @@ import java.util.Objects;
 
 /** Fixed-rate stepping for the opt-in, double-precision multibody world. */
 public final class MultiBodySteps {
+    public static final int LEVEL_STEP_HZ = 60;
+
+    /** Runtime accessor so incremental Kotlin builds never inline a stale compile-time Hz constant. */
+    public static int levelStepHz() {
+        return LEVEL_STEP_HZ;
+    }
+
     private MultiBodySteps() {}
 
     /** Check the native fixed-step entry and world ownership without advancing time. */
@@ -21,6 +28,12 @@ public final class MultiBodySteps {
     public static void step60(MultiBodySpace space, int contactFlags) {
         prepare(space, contactFlags);
         advance(space.nativeId(), contactFlags);
+    }
+
+    /** Advance the opt-in Level by one double-precision interval with a 20-iteration budget. */
+    public static void stepLevel(MultiBodySpace space, int contactFlags) {
+        prepare(space, contactFlags);
+        advanceFixed(space.nativeId(), contactFlags, 1.0 / LEVEL_STEP_HZ);
     }
 
     /** Solver-time witnesses in metres and signed world impulses on this carrier in N s. */
@@ -58,5 +71,6 @@ public final class MultiBodySteps {
 
     private static native double[] advanceObserved(long space, int contactFlags, long tree);
     private static native void advance(long space, int contactFlags);
+    private static native void advanceFixed(long space, int contactFlags, double stepSeconds);
     private static native void validateWorld(long space);
 }

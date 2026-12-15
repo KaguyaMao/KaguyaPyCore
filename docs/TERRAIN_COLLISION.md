@@ -1,31 +1,34 @@
 # 地形碰撞
 
-更新时间：2026-10-20
+更新时间：2026-11-15
 范围：通用 Minecraft voxel/AABB 地形。车辆地形策略见
 `SuperbWarfare:docs/physics/ARCHITECTURE.md`。
 
 ## 三阶段构建
 
-1. 主线程：`SectionSnapshot.snapshotFromChunk` 遍历指定区段，复制 `BlockState` 和 voxel
-   collision AABB。
-2. Builder：`TerrainShapePlan.build` 把连续完整方块沿 X 轴合并，保留非完整方块的各子碰撞箱。
-3. 物理线程：为计划创建 `CompoundCollisionShape` 和质量为零的静态 `PhysicsRigidBody`。
+1. 主线程：`SectionSnapshot.snapshotFromChunk` 遍历指定区段，复制 voxel collision AABB；
+   快照不持有 `BlockState`、Level 或 Chunk。
+2. Builder：`TerrainShapePlan.build` 三维合并完整方块，再对非完整方块做精确坐标扫描并集。
+   `exactBoxes` 保留 double 边界，`boxes` 是原有 Float 中心/半尺寸视图。
+3. 物理线程安装 `TerrainBoxCache` 合并后的精确并集。每个长方体各有一个零质量刚体及盒形。
 
 这条边界保证 builder 不访问 Minecraft 世界，物理对象也不在 builder 或主线程创建。
 
 ## 坐标
 
-计划中的子形状中心相对于区段中心 `(8,8,8)`。区段刚体放在 `section.minBlock + (8,8,8)`，
-二者相加还原方块世界坐标。完整方块使用半尺寸 `.5`；非完整 voxel box 按原始 min/max 转换。
+计划边界相对于区段中心 `(8,8,8)`，加上 `section.minBlock + (8,8,8)` 还原世界坐标。
+可选双精度 Level 直接从 `exactBoxes` 的跨区段并集计算盒中心与半尺寸，按 double 送入
+零边距 `ExactBoxShape` 与刚体位置。默认世界使用单精度 `BoxCollisionShape`。
+[验证](TESTING.md#双精度-level-的真实方块盒)
 
 ## 激活和预取
 
 请求 `DRIVABLE` 或属于 `CHASSIS` 的动态/运动学刚体会生成激活 AABB。主线程据此：
 
-- 横向预取周围两区块；
+- 横向预取周围一区块；
 - 纵向预取 body 所在区段上下各一区段；
-- 仅把与膨胀后 AABB 相交的已建区段加入 Bullet world；
-- body 远离后从 world 移除区段，但保留构建结果以便复用。
+- 对膨胀后 AABB 覆盖的已建区段统一合并，加入 Bullet world；
+- body 远离后移除原生碰撞盒，保留缓存范围内的 detached 计划；超出保留范围后淘汰。
 
 纵向限制避免为 5×5 区域的整个世界高度一次创建数百个地形刚体。
 
@@ -37,14 +40,33 @@
 - 服务端每次最多发送 4096 个脏区段到对应维度客户端。
 - 客户端网络 handler 回到客户端执行队列后再标记本地地形脏。
 
-区块卸载会取消 section build、递增 revision 并在物理线程移除 body。Level 销毁会停止
-builder executor 并清空全部集合。
+区块卸载会取消 section build、递增 revision，并在物理线程重新规划剩余激活区段的并集，
+拆开原来跨越卸载区段的盒。Level 销毁统一清空碰撞盒、计划和 builder executor。
 
 ## 当前形状策略
 
-当前实现忠实使用方块 collision voxel shape，但只进行区段内 X 方向完整方块合并。它不生成
-视觉网格，也不处理流体碰撞。更激进的三维贪心合并可以作为后续优化，但必须保留台阶、
-栅栏等非完整形状。
+合并前后并集严格相同：允许合并完整方块、同高半砖、完整公共面的局部盒；楼梯、栅栏、
+墙、孔洞、边点接触和微小缝隙仍按真实边界表达。重叠盒和 T 形分区先按原始坐标分割，
+再沿完整横截面反复贪心合并；结果不重叠，不承诺全局最少盒数。
+
+跨区段碰撞盒由 manager 的统一宿主持有，不能再按一个 section 的 owner 删除。
+`TerrainBoxCache.sources` 保存所有激活来源区段的 revision。只在来源变化时重规划；
+double 边界完全相同的盒复用原刚体和接触。新盒全部创建并加入后，再移除消失的旧盒；
+同一物理线程两次 solve 之间完成，revision 锁覆盖替换与 applied snapshot 提交。
+新增入世界失败会移除本次新盒并保留原几何。已知空区段仍可 built/ready，不需要原生盒。
+
+默认世界的盒 margin 为 `.001 m`。精确并集检查之外，原生测试覆盖射线、扫掠法线/表面高度、
+接缝静态承载、编辑和卸载；不通过改变接触法线、扩大体积或人工支撑保持承载。
+
+**并集内部面（SuperbWarfare 决定 D8，2026-11-24）。** 合并盒之间的公共面不在并集边界上。物体在公共面附近深压入时，
+窄相可能把公共面当成最近穿出面，报告水平法向（99A 首碰压入 73 mm，履带角越过 z = −3 的公共面 61 mm，得到
+(0, 0, 1) 法向和 137,972 N·s）。`internal_face_contacts.h` 的 `removeInternalFaceContacts` 在材料求解入口、
+私有试算入口和公开流形发布前，删除落在被覆盖面上的接触点：盒上见证点投影到原面，沿精确面轴向外的射线
+从同一物体本组接触的另一个零质量静态盒内部开始（区间 entry ≤ 0 < exit，按安装边界精确比较，不留余量）。
+棱边与顶点法向、外侧为空的面、任何真实缝隙（含 1e-10 m 与 2⁻⁴⁸ m）上的接触保留。该处理不改法向、深度和冲量，
+只去掉并集内部的伪接触；承载仍由覆盖盒在真实边界上的接触提供。
+默认SubSimplex射线带平方距离1e-4提前结束阈值，盒尺寸变化可造成毫米级查询差异；
+严格外表面对比用原生GJK射线，生产查询标志不变。并集等价不代表浮点查询输出逐位相同。
 
 ## 车辆地形边界
 
@@ -113,4 +135,4 @@ terrainManager.releaseRegion(consumerId)         // 消费者关闭时立即释�
 
 每个 manager 的 terrain revision 单调递增，section 淘汰后重建也不会复用旧 revision。
 每个 section 同时至多一个 snapshot/build/apply；新编辑会使旧 build 失效，旧计划不能替换
-当前 solver body。完整的新计划可用后才替换旧 section body。
+当前 solver 几何。完整的新计划可用后才重规划统一缓存并提交 snapshot。

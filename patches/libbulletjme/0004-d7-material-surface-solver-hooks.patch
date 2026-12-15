@@ -1,0 +1,254 @@
+# Tier: legacy-d7 (slated for removal in stage N6 once R1 is accepted)
+# Upstream file: src/main/native/bullet3/BulletDynamics/Featherstone/btMultiBodyConstraintSolver.cpp
+# Purpose: MaterialSpanShape witness row projection, pressure groups, impulse history,
+#          island step interception, FiniteCapture and SweptPrismaticLimit hooks.
+diff --git a/src/main/native/bullet3/BulletDynamics/Featherstone/btMultiBodyConstraintSolver.cpp b/src/main/native/bullet3/BulletDynamics/Featherstone/btMultiBodyConstraintSolver.cpp
+index d6ff530..2055a3b 100644
+--- a/src/main/native/bullet3/BulletDynamics/Featherstone/btMultiBodyConstraintSolver.cpp
++++ b/src/main/native/bullet3/BulletDynamics/Featherstone/btMultiBodyConstraintSolver.cpp
+@@ -1,6 +1,14 @@
+ // Altered solver: KaguyaPyCore double-precision Featherstone patches (see patches/libbulletjme/).
+ #include <cstdint>
+ #include <limits>
++#include "material_witness_normalization.h"
++#include "material_witness_coordinates.h"
++#include "material_island_step.h"
++#include "finite_capture.h"
++#include "swept_prismatic_limit.h"
++#include "material_impulse_history.h"
++#include "material_pressure.h"
++#include "material_friction.h"
+ /*
+ Bullet Continuous Collision Detection and Physics Library
+ Copyright (c) 2013 Erwin Coumans  http://bulletphysics.org
+@@ -56,7 +64,10 @@ btScalar btMultiBodyConstraintSolver::solveSingleIteration(int iteration, btColl
+ 	}
+ 	leastSquaredResidual = btMax(leastSquaredResidual, nonContactResidual);
+ 
+-	//solve featherstone normal contact
++	if (iteration == 0) {
++        material_surface::MaterialPressureGroups::prepare(manifoldPtr, numManifolds, m_multiBodyNormalContactConstraints, m_data);
++    }
++    //solve featherstone normal contact
+ 	for (int j0 = 0; j0 < m_multiBodyNormalContactConstraints.size(); j0++)
+ 	{
+ 		int index = j0;  //iteration&1? j0 : m_multiBodyNormalContactConstraints.size()-1-j0;
+@@ -77,7 +88,8 @@ btScalar btMultiBodyConstraintSolver::solveSingleIteration(int iteration, btColl
+ 			constraint.m_multiBodyB->setPosUpdated(false);
+ 	}
+ 
+-	//solve featherstone frictional contact
++	material_surface::MaterialPressureGroups::distribute(m_multiBodyNormalContactConstraints);
++    //solve featherstone frictional contact
+ 	if (infoGlobal.m_solverMode & SOLVER_USE_2_FRICTION_DIRECTIONS && ((infoGlobal.m_solverMode & SOLVER_DISABLE_IMPLICIT_CONE_FRICTION) == 0))
+ 	{
+ 		for (int j1 = 0; j1 < this->m_multiBodySpinningFrictionContactConstraints.size(); j1++)
+@@ -498,7 +510,12 @@ btScalar btMultiBodyConstraintSolver::resolveConeFrictionConstraintRows(const bt
+ 		bodyB->internalApplyImpulse(cB.m_contactNormal2 * bodyB->internalGetInvMass(), cB.m_angularComponentB, deltaImpulseB);
+ 	}
+ 
+-	btScalar deltaVel = deltaImpulseA / cA.m_jacDiagABInv + deltaImpulseB / cB.m_jacDiagABInv;
++	if (material_surface::materialContact(cA)) {
++        const auto u = cA.m_jacDiagABInv > 0 ? deltaImpulseA / cA.m_jacDiagABInv : 0;
++        const auto v = cB.m_jacDiagABInv > 0 ? deltaImpulseB / cB.m_jacDiagABInv : 0;
++        return std::hypot(u, v);
++    }
++    btScalar deltaVel = deltaImpulseA / cA.m_jacDiagABInv + deltaImpulseB / cB.m_jacDiagABInv;
+ 	return deltaVel;
+ }
+ 
+@@ -599,7 +616,8 @@ void btMultiBodyConstraintSolver::setupMultiBodyContactConstraint(btMultiBodySol
+ 		btAssert(m_data.m_jacobians.size() == m_data.m_deltaVelocitiesUnitImpulse.size());
+ 
+ 		btScalar* jac1 = &m_data.m_jacobians[solverConstraint.m_jacAindex];
+-		multiBodyA->fillContactJacobianMultiDof(solverConstraint.m_linkA, cp.getPositionWorldOnA(), contactNormal, jac1, m_data.scratch_r, m_data.scratch_v, m_data.scratch_m);
++		const material_surface::WitnessRowScope witnessRow(cp, 0);
++        material_surface::fillContactRow(*multiBodyA, solverConstraint.m_linkA, cp.getPositionWorldOnA(), contactNormal, jac1, m_data.scratch_r, m_data.scratch_v, m_data.scratch_m);
+ 		btScalar* delta = &m_data.m_deltaVelocitiesUnitImpulse[solverConstraint.m_jacAindex];
+ 		multiBodyA->calcAccelerationDeltasMultiDof(&m_data.m_jacobians[solverConstraint.m_jacAindex], delta, m_data.scratch_r, m_data.scratch_v);
+ 
+@@ -642,7 +660,8 @@ void btMultiBodyConstraintSolver::setupMultiBodyContactConstraint(btMultiBodySol
+ 		m_data.m_deltaVelocitiesUnitImpulse.resize(m_data.m_deltaVelocitiesUnitImpulse.size() + ndofB);
+ 		btAssert(m_data.m_jacobians.size() == m_data.m_deltaVelocitiesUnitImpulse.size());
+ 
+-		multiBodyB->fillContactJacobianMultiDof(solverConstraint.m_linkB, cp.getPositionWorldOnB(), -contactNormal, &m_data.m_jacobians[solverConstraint.m_jacBindex], m_data.scratch_r, m_data.scratch_v, m_data.scratch_m);
++		const material_surface::WitnessRowScope witnessRow(cp, 1);
++        material_surface::fillContactRow(*multiBodyB, solverConstraint.m_linkB, cp.getPositionWorldOnB(), -contactNormal, &m_data.m_jacobians[solverConstraint.m_jacBindex], m_data.scratch_r, m_data.scratch_v, m_data.scratch_m);
+ 		multiBodyB->calcAccelerationDeltasMultiDof(&m_data.m_jacobians[solverConstraint.m_jacBindex], &m_data.m_deltaVelocitiesUnitImpulse[solverConstraint.m_jacBindex], m_data.scratch_r, m_data.scratch_v);
+ 
+ 		btVector3 torqueAxis1 = rel_pos2.cross(contactNormal);
+@@ -1279,7 +1298,15 @@ void btMultiBodyConstraintSolver::convertMultiBodyContact(btPersistentManifold*
+ 	//	if (!solverBodyA || (solverBodyA->m_invMass.isZero() && (!solverBodyB || solverBodyB->m_invMass.isZero())))
+ 	//	return;
+ 
+-	//only a single rollingFriction per manifold
++	for (int index = manifold->getNumContacts() - 1; index >= 0; --index) {
++        const auto& point = manifold->getContactPoint(index);
++        if (material_surface::insideSharedFace(fcA, point.getPositionWorldOnA(), -point.m_normalWorldOnB) ||
++            material_surface::insideSharedFace(fcB, point.getPositionWorldOnB(), point.m_normalWorldOnB)) {
++            manifold->removeContactPoint(index);
++        }
++    }
++    material_surface::WitnessCoordinates::capture(*manifold);
++    //only a single rollingFriction per manifold
+ 	int rollingFriction = 4;
+ 
+ 	for (int j = 0; j < manifold->getNumContacts(); j++)
+@@ -1289,6 +1316,8 @@ void btMultiBodyConstraintSolver::convertMultiBodyContact(btPersistentManifold*
+ 		if (cp.getDistance() <= manifold->getContactProcessingThreshold())
+ 		{
+ 			btScalar relaxation;
++            const auto motion = material_surface::relativeContactMotion(
++                cp, mbA, fcA ? fcA->m_link : -1, mbB, fcB ? fcB->m_link : -1);
+ 
+ 			int frictionIndex = m_multiBodyNormalContactConstraints.size();
+ 
+@@ -1363,7 +1392,7 @@ void btMultiBodyConstraintSolver::convertMultiBodyContact(btPersistentManifold*
+ 				}
+ 				rollingFriction--;
+ 			}
+-			if (!useCachedDirections)
++			if (!motion && !useCachedDirections)
+ 			{ /*
+ 				cp.m_lateralFrictionDir1 = vel - cp.m_normalWorldOnB * rel_vel;
+ 				btScalar lat_rel_vel = cp.m_lateralFrictionDir1.length2();
+@@ -1406,14 +1435,33 @@ void btMultiBodyConstraintSolver::convertMultiBodyContact(btPersistentManifold*
+ 			}
+ 			else
+ 			{
+-				addMultiBodyFrictionConstraint(cp.m_lateralFrictionDir1, cp.m_appliedImpulseLateral1, manifold, frictionIndex, cp, colObj0, colObj1, relaxation, infoGlobal, cp.m_contactMotion1, cp.m_frictionCFM);
++				addMultiBodyFrictionConstraint(cp.m_lateralFrictionDir1, cp.m_appliedImpulseLateral1, manifold, frictionIndex, cp, colObj0, colObj1, relaxation, infoGlobal, motion ? motion->velocity.dot(cp.m_lateralFrictionDir1) : cp.m_contactMotion1,
++                    cp.m_frictionCFM);
+ 
+ 				if ((infoGlobal.m_solverMode & SOLVER_USE_2_FRICTION_DIRECTIONS))
+-					addMultiBodyFrictionConstraint(cp.m_lateralFrictionDir2, cp.m_appliedImpulseLateral2, manifold, frictionIndex, cp, colObj0, colObj1, relaxation, infoGlobal, cp.m_contactMotion2, cp.m_frictionCFM);
++					addMultiBodyFrictionConstraint(cp.m_lateralFrictionDir2, cp.m_appliedImpulseLateral2, manifold, frictionIndex, cp, colObj0, colObj1, relaxation, infoGlobal, motion ? motion->velocity.dot(cp.m_lateralFrictionDir2) : cp.m_contactMotion2,
++                    cp.m_frictionCFM);
+ 				solverConstraint.m_appliedImpulse = 0.f;
+ 				solverConstraint.m_appliedPushImpulse = 0.f;
+       }
+ 
++if (motion) {
++            const auto limit = btMin(solverConstraint.m_friction, motion->frictionLimit);
++            solverConstraint.m_friction = limit;
++            for (int index = solverConstraint.m_frictionIndex; index < m_multiBodyFrictionContactConstraints.size(); ++index) {
++                auto& row = m_multiBodyFrictionContactConstraints[index];
++                row.m_friction = limit;
++                row.m_lowerLimit = -limit;
++                row.m_upperLimit = limit;
++            }
++        }
++        if ((infoGlobal.m_solverMode & SOLVER_USE_2_FRICTION_DIRECTIONS) &&
++             !(infoGlobal.m_solverMode & SOLVER_DISABLE_IMPLICIT_CONE_FRICTION) &&
++             material_surface::materialContact(solverConstraint)) {
++            const int first = solverConstraint.m_frictionIndex;
++            material_surface::scaleDiskRows(m_multiBodyFrictionContactConstraints[first],
++                                            m_multiBodyFrictionContactConstraints[first + 1]);
++        }
+ #endif  //ENABLE_FRICTION
+ 		}
+ 		else
+@@ -1465,7 +1513,12 @@ void btMultiBodyConstraintSolver::convertContacts(btPersistentManifold** manifol
+ 	{
+ 		btMultiBodyConstraint* c = m_tmpMultiBodyConstraints[i];
+ 		m_data.m_solverBodyPool = &m_tmpSolverBodyPool;
+-		m_data.m_fixedBodyId = m_fixedBodyId;
++		if (auto* capture = dynamic_cast<FiniteCapture*>(c)) {
++            if (auto* rigid = capture->rigidB()) {
++                capture->setRigidSolverIndex(getOrInitSolverBody(*rigid, infoGlobal.m_timeStep));
++            }
++        }
++        m_data.m_fixedBodyId = m_fixedBodyId;
+ 
+ 		c->createConstraintRows(m_multiBodyNonContactConstraints, m_data, infoGlobal);
+ 	}
+@@ -1545,6 +1598,7 @@ static void applyJointFeedback(btMultiBodyJacobianData& data, const btMultiBodyS
+ 
+ void btMultiBodyConstraintSolver::writeBackSolverBodyToMultiBody(btMultiBodySolverConstraint& c, btScalar deltaTime)
+ {
++    material_surface::TrialRowImpulses::record(c, m_data);
+ #if 1
+ 
+ 	//bod->addBaseForce(m_gravity * bod->getBaseMass());
+@@ -1553,6 +1607,9 @@ void btMultiBodyConstraintSolver::writeBackSolverBodyToMultiBody(btMultiBodySolv
+ 	if (c.m_orgConstraint)
+ 	{
+ 		c.m_orgConstraint->internalSetAppliedImpulse(c.m_orgDofIndex, c.m_appliedImpulse);
++        if (auto* limit = dynamic_cast<SweptPrismaticLimit*>(c.m_orgConstraint)) {
++            limit->transportImpact(c, m_data, deltaTime);
++        }
+ 	}
+ 
+ 	if (c.m_multiBodyA)
+@@ -1560,7 +1617,12 @@ void btMultiBodyConstraintSolver::writeBackSolverBodyToMultiBody(btMultiBodySolv
+ 		c.m_multiBodyA->setCompanionId(-1);
+ 		btVector3 force = c.m_contactNormal1 * (c.m_appliedImpulse / deltaTime);
+ 		btVector3 torque = c.m_relpos1CrossNormal * (c.m_appliedImpulse / deltaTime);
+-		if (c.m_linkA < 0)
++		const auto* material = c.m_orgConstraint ? nullptr : material_surface::ContactCollider::lookup(*c.m_multiBodyA, c.m_linkA);
++        if (material && c.m_originalContactPoint) {
++            const auto* point = static_cast<const btManifoldPoint*>(c.m_originalContactPoint);
++            const material_surface::WitnessRowScope witnessRow(*point, 0);
++            material->recordForce(point->getPositionWorldOnA(), force);
++        } else if (c.m_linkA < 0)
+ 		{
+ 			c.m_multiBodyA->addBaseConstraintForce(force);
+ 			c.m_multiBodyA->addBaseConstraintTorque(torque);
+@@ -1579,7 +1641,15 @@ void btMultiBodyConstraintSolver::writeBackSolverBodyToMultiBody(btMultiBodySolv
+ 			c.m_multiBodyB->setCompanionId(-1);
+ 			btVector3 force = c.m_contactNormal2 * (c.m_appliedImpulse / deltaTime);
+ 			btVector3 torque = c.m_relpos2CrossNormal * (c.m_appliedImpulse / deltaTime);
+-			if (c.m_linkB < 0)
++			const auto* material = c.m_orgConstraint ? nullptr : material_surface::ContactCollider::lookup(*c.m_multiBodyB, c.m_linkB);
++        if (auto* capture = dynamic_cast<FiniteCapture*>(c.m_orgConstraint);
++            capture && capture->recordTangentForce(force)) {
++            // This capture has distributed its world force across the anchor owners.
++        } else if (material && c.m_originalContactPoint) {
++            const auto* point = static_cast<const btManifoldPoint*>(c.m_originalContactPoint);
++            const material_surface::WitnessRowScope witnessRow(*point, 1);
++            material->recordForce(point->getPositionWorldOnB(), force);
++        } else if (c.m_linkB < 0)
+ 			{
+ 				c.m_multiBodyB->addBaseConstraintForce(force);
+ 				c.m_multiBodyB->addBaseConstraintTorque(torque);
+@@ -1656,6 +1726,7 @@ btScalar btMultiBodyConstraintSolver::solveGroupCacheFriendlyFinish(btCollisionO
+ 			{
+ 				pt->m_appliedImpulseLateral2 = 0;
+ 			}
++            material_surface::MaterialImpulseHistory::record(solverConstraint, *pt);
+ 		}
+ 	}
+ 
+@@ -1759,7 +1830,9 @@ btScalar btMultiBodyConstraintSolver::solveGroupCacheFriendlyFinish(btCollisionO
+ #endif
+ #endif
+ 
+-	return btSequentialImpulseConstraintSolver::solveGroupCacheFriendlyFinish(bodies, numBodies, infoGlobal);
++	material_surface::TrialRowImpulses::recordRigidBodies(m_tmpSolverBodyPool);
++    material_surface::MaterialTrialInstall::writeBack(m_tmpSolverBodyPool);
++    return btSequentialImpulseConstraintSolver::solveGroupCacheFriendlyFinish(bodies, numBodies, infoGlobal);
+ }
+ 
+ void btMultiBodyConstraintSolver::solveMultiBodyGroup(btCollisionObject** bodies, int numBodies, btPersistentManifold** manifold, int numManifolds, btTypedConstraint** constraints, int numConstraints, btMultiBodyConstraint** multiBodyConstraints, int numMultiBodyConstraints, const btContactSolverInfo& info, btIDebugDraw* debugDrawer, btDispatcher* dispatcher)
+@@ -1767,8 +1840,19 @@ void btMultiBodyConstraintSolver::solveMultiBodyGroup(btCollisionObject** bodies
+ 	//printf("solveMultiBodyGroup: numBodies=%d, numConstraints=%d, numManifolds=%d, numMultiBodyConstraints=%d\n", numBodies, numConstraints, numManifolds, numMultiBodyConstraints);
+ 
+ 	//printf("solveMultiBodyGroup start\n");
+-	m_tmpMultiBodyConstraints = multiBodyConstraints;
+-	m_tmpNumMultiBodyConstraints = numMultiBodyConstraints;
++	material_surface::normalizeMaterialWitnesses(manifold, numManifolds);
++    const material_surface::WitnessCoordinates witnessBatch;
++    std::vector<btTypedConstraint*> unsolvedJoints;
++    material_surface::MaterialTrialInstall::retainUnsolvedJoints(constraints, numConstraints, unsolvedJoints);
++    if (material_surface::MaterialIslandStep::consume(bodies, numBodies, multiBodyConstraints, numMultiBodyConstraints,
++                manifold, numManifolds)) {
++            // Independent rigid joints still use the normal Bullet solve.
++            numMultiBodyConstraints = 0;
++            numManifolds = 0;
++        }
++        m_tmpMultiBodyConstraints = multiBodyConstraints;
++	material_surface::MaterialPressureGroups pressureGroups;
++    m_tmpNumMultiBodyConstraints = numMultiBodyConstraints;
+ 
+ 	btSequentialImpulseConstraintSolver::solveGroup(bodies, numBodies, manifold, numManifolds, constraints, numConstraints, info, debugDrawer, dispatcher);
+ 

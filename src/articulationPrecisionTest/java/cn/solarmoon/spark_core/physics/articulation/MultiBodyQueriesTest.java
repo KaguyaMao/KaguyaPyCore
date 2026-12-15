@@ -420,6 +420,54 @@ class MultiBodyQueriesTest {
         return result;
     }
 
+    @Test
+    void kinematicsSnapshotMatchesPointDirectionAndJointQueriesExactly() {
+        var space = new MultiBodySpace(new Vector3f(-10, -10, -10), new Vector3f(10, 10, 10),
+                PhysicsSpace.BroadphaseType.DBVT);
+        try {
+            var subject = tree();
+            space.addMultiBody(subject);
+            space.update(1f / 60, 0);
+            try (var queries = new MultiBodyQueries(space, subject)) {
+                var kin = queries.kinematics();
+                assertEquals(subject.countConfiguredLinks(), kin.linkCount());
+                assertArrayEquals(queries.jointPositions(), kin.jointPositions(), 1e-13);
+                assertArrayEquals(queries.jointVelocities(), kin.jointVelocities(), 1e-13);
+                var offsets = List.of(Vector3d.ZERO, new Vector3d(.12, -.07, .04), new Vector3d(-.3, .15, .22));
+                var dirs = List.of(new Vector3d(1, 0, 0), new Vector3d(0, 1, 0), new Vector3d(0, 0, 1));
+                for (int link = -1; link < kin.linkCount(); ++link) {
+                    for (var local : offsets) {
+                        var expected = queries.point(new MultiBodyQueries.Point(link, local));
+                        var actual = kin.point(link, local);
+                        assertEquals(expected.position().x(), actual.position().x(), 1e-12);
+                        assertEquals(expected.position().y(), actual.position().y(), 1e-12);
+                        assertEquals(expected.position().z(), actual.position().z(), 1e-12);
+                        assertEquals(expected.velocity().x(), actual.velocity().x(), 1e-12);
+                        assertEquals(expected.velocity().y(), actual.velocity().y(), 1e-12);
+                        assertEquals(expected.velocity().z(), actual.velocity().z(), 1e-12);
+                        assertEquals(expected.angularVelocity().x(), actual.angularVelocity().x(), 1e-12);
+                        assertEquals(expected.angularVelocity().y(), actual.angularVelocity().y(), 1e-12);
+                        assertEquals(expected.angularVelocity().z(), actual.angularVelocity().z(), 1e-12);
+                        assertEquals(expected.mass(), actual.mass(), 1e-13);
+                        assertEquals(expected.localInertia().x(), actual.localInertia().x(), 1e-13);
+                        assertEquals(expected.localInertia().y(), actual.localInertia().y(), 1e-13);
+                        assertEquals(expected.localInertia().z(), actual.localInertia().z(), 1e-13);
+                    }
+                    for (var d : dirs) {
+                        var expectedDir = queries.direction(link, d);
+                        var actualDir = kin.direction(link, d);
+                        assertEquals(expectedDir.x(), actualDir.x(), 1e-12);
+                        assertEquals(expectedDir.y(), actualDir.y(), 1e-12);
+                        assertEquals(expectedDir.z(), actualDir.z(), 1e-12);
+                    }
+                }
+            }
+            space.removeMultiBody(subject);
+        } finally {
+            space.destroy();
+        }
+    }
+
     private static native double[] inspectFrames(long space, long tree);
     private static native double[] auditQueryMutation(long space, long tree, boolean refreshCaches, Runnable query);
 }

@@ -15,8 +15,25 @@ class PhysicsWorld(val level: PhysicsLevel) : PhysicsSoftSpace(
     levelWorldMax(),
     PhysicsSpace.BroadphaseType.DBVT,
     CollisionConfiguration(8192, 0)
-) {
+), ManagedPhysicsSpace {
     private val events = WorldContactEvents(level)
+    private val trackedNonTerrain = LinkedHashSet<PhysicsCollisionObject>(64)
+    private val trackedTerrain = HashSet<PhysicsCollisionObject>(256)
+
+    @Volatile
+    private var nonTerrainCountSnapshot: Int = 0
+
+    override val nonTerrainObjects: Collection<PhysicsCollisionObject>
+        get() = trackedNonTerrain
+
+    override val nonTerrainObjectCount: Int
+        get() = nonTerrainCountSnapshot
+
+    override val terrainObjectCount: Int
+        get() = trackedTerrain.size
+
+    override val liveMultiBodyCount: Int
+        get() = 0
 
     init {
         configureLevelWorld(level)
@@ -40,11 +57,22 @@ class PhysicsWorld(val level: PhysicsLevel) : PhysicsSoftSpace(
 
     override fun addCollisionObject(body: PhysicsCollisionObject) {
         super.addCollisionObject(body)
+        if (isPureStaticTerrainBody(body)) {
+            trackedTerrain.add(body)
+            trackedNonTerrain.remove(body)
+        } else {
+            trackedNonTerrain.add(body)
+            trackedTerrain.remove(body)
+        }
+        nonTerrainCountSnapshot = trackedNonTerrain.size
         body.triggerBodyEvent(PhysicsBodyEvent.AddedToWorld)
     }
 
     override fun removeCollisionObject(body: PhysicsCollisionObject) {
         super.removeCollisionObject(body)
+        trackedTerrain.remove(body)
+        trackedNonTerrain.remove(body)
+        nonTerrainCountSnapshot = trackedNonTerrain.size
         body.triggerBodyEvent(PhysicsBodyEvent.RemovedFromWorld)
     }
 }

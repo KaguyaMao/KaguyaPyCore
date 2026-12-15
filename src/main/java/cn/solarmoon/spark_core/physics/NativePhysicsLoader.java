@@ -37,7 +37,7 @@ public final class NativePhysicsLoader {
             loadExplicit(override);
         } else {
             PlatformNative platform = detectPlatform(System.getProperty("os.name"), System.getProperty("os.arch"));
-            if (Boolean.getBoolean("spark.physics.articulation.level")) {
+            if (!"false".equalsIgnoreCase(System.getProperty("spark.physics.articulation.level"))) {
                 loadArticulationBundle(platform);
             } else {
                 loadDefault(platform);

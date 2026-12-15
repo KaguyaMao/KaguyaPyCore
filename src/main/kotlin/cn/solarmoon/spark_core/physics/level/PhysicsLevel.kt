@@ -46,8 +46,8 @@ open class PhysicsLevel(
     open val mcLevel: Level
 ) : AutoCloseable, TaskSubmitOffice, PhysicsTickListener {
     companion object {
+        /** Base rate used by the rigid-body backend. */
         const val TPS = 60
-        private const val SUBSTEPS_PER_MC_TICK = 3
         private const val MULTIBODY_ITERATIONS = 20
         /** Safety bound so a task that keeps enqueueing work cannot hang shutdown. */
         private const val MAX_DRAIN_ROUNDS = 64
@@ -79,7 +79,10 @@ open class PhysicsLevel(
     })
     private val cleanupScheduled = AtomicBoolean(false)
     private val stepQueued = AtomicBoolean(false)
-    private val stepBacklog = PhysicsStepBacklog()
+    private val articulated = System.getProperty("spark.physics.articulation.level") != "false"
+    private val baseStepsPerSecond = if (articulated) MultiBodySteps.levelStepHz() else TPS
+    val baseStepSeconds: Double = 1.0 / baseStepsPerSecond
+    private val stepBacklog = PhysicsStepBacklog(baseStepsPerSecond)
     val stepProgress: PhysicsStepProgress get() = stepBacklog.progress
     private val requestedPoses = AtomicReference<Map<Entity, EntityPose>>(emptyMap())
     private val restartCount = AtomicInteger(0)
@@ -128,9 +131,11 @@ open class PhysicsLevel(
     private val terrainRayFrom = Vector3f()
     private val terrainRayTo = Vector3f()
     private val terrainRayNormal = Vector3f()
+    /** 物理线程私有的休眠碰撞体不可变帧缓存与 scratch 缓冲（P4a 休眠车辆零 JNI 采集）。 */
+    private val captureScratch = FrameCaptureScratch()
+    private val sleepingBodyFrames = java.util.IdentityHashMap<PhysicsCollisionObject, BodyFrame>()
     @Volatile private var physicsThread: Thread? = null
 
-    private val articulated = java.lang.Boolean.getBoolean("spark.physics.articulation.level")
     private lateinit var space: PhysicsSpace
 
     /** The default Level backend used by existing rigid and soft body integrations. */
@@ -149,8 +154,11 @@ open class PhysicsLevel(
     // not construct managers while the base constructor is still running:
     // Kotlin dispatches the open property to the not-yet-initialized override,
     // which would hand the managers a null Level during world startup.
-    val terrainManager: PhysicsChunkManager by lazy(LazyThreadSafetyMode.NONE) { PhysicsChunkManager(this) }
-    val blockShapeManager: BlockShapeManager by lazy(LazyThreadSafetyMode.NONE) { BlockShapeManager(this) }
+    private val terrainManagerLazy = lazy(LazyThreadSafetyMode.NONE) { PhysicsChunkManager(this) }
+    private val blockShapeManagerLazy = lazy(LazyThreadSafetyMode.NONE) { BlockShapeManager(this) }
+    val terrainManager: PhysicsChunkManager by terrainManagerLazy
+    val blockShapeManager: BlockShapeManager by blockShapeManagerLazy
+    internal val isTerrainManagerInitialized: Boolean get() = terrainManagerLazy.isInitialized()
     val state: PhysicsLevelState get() = stateRef.get()
     val latestFrame: PhysicsFrameSnapshot get() = frameRef.get()
     val tickCount: Long get() = physicsTick.get()
@@ -168,7 +176,7 @@ open class PhysicsLevel(
         private set
 
     /** Actual Bullet dt, set before each update and stable throughout its Pre/contact/Post callbacks. */
-    @Volatile var stepSeconds: Float = 1f / TPS
+    @Volatile var stepSeconds: Float = baseStepSeconds.toFloat()
         private set
 
     fun start() {
@@ -264,22 +272,46 @@ open class PhysicsLevel(
     internal fun spaceOrNull(): PhysicsSpace? = if (::space.isInitialized) space else null
 
     fun removeAttachedBodies(entity: Entity) {
-        submitImmediateTask {
+        // Removing a tree closes its spans and attachments, which unregister tick listeners. PhysicsSpace
+        // iterates those listeners while it calls prePhysicsTick/physicsTick, where ALL tasks also run, so
+        // this structural change waits for FRAME_PRE, drained before the native step (exchange 0189).
+        submitImmediateTask(PPhase.FRAME_PRE) {
             registeredBodies.filter { it.attachedEntity === entity }.toList().forEach(::removeBodyNow)
             val current = spaceOrNull() as? MultiBodySpace
             if (current != null) {
                 val attached = current.multiBodyList.filter { tree ->
                     tree.listColliders().any { it.attachedEntity === entity || it.owner === entity }
                 }
-                attached.forEach(current::removeMultiBody)
+                attached.forEach { tree ->
+                    tree.listColliders().forEach(sleepingBodyFrames::remove)
+                    current.removeMultiBody(tree)
+                }
             }
         }
     }
 
     protected open fun requestEntities(): List<Entity> = trackedEntities.toList()
 
+    /** True when the level holds registered bodies, admitted multibodies, or queued worker tasks. */
+    protected fun hasLiveSimulationOrTasks(): Boolean {
+        if (registeredBodies.isNotEmpty() || registeredJoints.isNotEmpty()) return true
+        val managed = spaceOrNull() as? ManagedPhysicsSpace
+        if (managed != null && (managed.liveMultiBodyCount > 0 || managed.nonTerrainObjectCount > 0)) return true
+        for (q in immediateTasks.values) {
+            if (q.isNotEmpty()) return true
+        }
+        for (m in deduplicatedTasks.values) {
+            if (m.isNotEmpty()) return true
+        }
+        return false
+    }
+
+    /** Subclasses (such as [ClientPhysicsLevel]) may skip idle ticks when no local physics exist. */
+    protected open fun shouldSkipIdleStep(): Boolean = false
+
     fun requestStep() {
         if (!isAcceptingTasks() || !::space.isInitialized) return
+        if (shouldSkipIdleStep()) return
         val terrainStarted = System.nanoTime()
         terrainManager.tickMainThread(latestFrame.terrainActivationBoxes)
         val requestTerrainNanos = System.nanoTime() - terrainStarted
@@ -295,7 +327,7 @@ open class PhysicsLevel(
             ))
         })
         val requestPoseCaptureNanos = System.nanoTime() - poseCaptureStarted
-        stepBacklog.request(SUBSTEPS_PER_MC_TICK)
+        stepBacklog.requestGameTick()
         queueStepWorker(requestPoseCaptureNanos)
     }
 
@@ -371,7 +403,9 @@ open class PhysicsLevel(
             applyAttachedEntityPoses(poses)
             timing.attachedPoseNanos = System.nanoTime() - attachedStarted
             val terrainStarted = System.nanoTime()
-            terrainManager.stepCollisionSpace(space)
+            if (terrainManagerLazy.isInitialized()) {
+                terrainManager.stepCollisionSpace(space)
+            }
             timing.terrainApplyNanos = System.nanoTime() - terrainStarted
 
             val bulletStarted = System.nanoTime()
@@ -381,14 +415,15 @@ open class PhysicsLevel(
                 if (!isAcceptingTasks()) return
                 physicsTick.incrementAndGet()
                 // Sample requests once per base step, never halfway through an update.
-                // tickCount remains 60 Hz even though callbacks and forces run N times.
+                // tickCount counts base steps even when the rigid backend subdivides one.
                 val subdivisions = solverSubsteps.current
-                stepSeconds = 1f / TPS / subdivisions
+                val scheduledSeconds = baseStepSeconds / subdivisions
+                stepSeconds = baseStepSeconds.toFloat() / subdivisions
                 space.solverInfo.setNumIterations(solverIterations.current)
+                val seconds = if (articulated) scheduledSeconds else stepSeconds.toDouble()
                 repeat(subdivisions) { subdivision ->
                     if (!isAcceptingTasks()) return
                     val stepSpace = space
-                    val seconds = if (stepSpace is MultiBodySpace) 1.0 / TPS else stepSeconds.toDouble()
                     substepStamp = substepClock.begin(worldEpoch.get(), physicsTick.get(), subdivision,
                         subdivisions, seconds)
                     // New contacts need their target before their very first solve.
@@ -397,7 +432,7 @@ open class PhysicsLevel(
                     var returned = false
                     try {
                         if (stepSpace is MultiBodySpace) {
-                            MultiBodySteps.step60(stepSpace, flags)
+                            MultiBodySteps.stepLevel(stepSpace, flags)
                         } else {
                             stepSpace.update(stepSeconds, 0, flags)
                         }
@@ -408,7 +443,7 @@ open class PhysicsLevel(
                         val integrated = returned || timing.reachedPostTick
                         substepClock.finish(integrated)
                         if (integrated) {
-                            stepBacklog.completeSubstep(1.0 / TPS / subdivisions)
+                            stepBacklog.completeSubstep(scheduledSeconds)
                             timing.substepCount++
                         }
                     }
@@ -417,22 +452,57 @@ open class PhysicsLevel(
             timing.bulletUpdateNanos = System.nanoTime() - bulletStarted
 
             val captureStarted = System.nanoTime()
-            val collisionObjects = space.pcoList
+            val managed = space as? ManagedPhysicsSpace
+            val collisionObjects = managed?.nonTerrainObjects ?: space.pcoList
+            val skippedTerrainCount = managed?.terrainObjectCount ?: 0
             val bodyCapacity = collisionObjects.size
             val articulatedSpace = space as? MultiBodySpace
-            val linkMotions = articulatedSpace?.let { world ->
-                world.multiBodyList.associateWith { MultiBodyQueries.linkMotions(world, it) }
+            val activeTrees = when (articulatedSpace) {
+                is MultiBodyPhysicsWorld -> articulatedSpace.activeMultiBodies()
+                null -> emptyList()
+                else -> articulatedSpace.multiBodyList
+            }
+            // P4a: 原生休眠的多体树跳过 linkMotions JNI，彻底消除休眠百车每帧冗余查询。
+            val linkMotions = if (articulatedSpace != null && activeTrees.isNotEmpty()) {
+                var map: java.util.IdentityHashMap<com.jme3.bullet.MultiBody, List<MultiBodyQueries.LinkMotion>>? = null
+                for (tree in activeTrees) {
+                    val baseCol = tree.baseCollider
+                    if (baseCol != null && !baseCol.isActive) continue
+                    val target = map ?: java.util.IdentityHashMap<com.jme3.bullet.MultiBody, List<MultiBodyQueries.LinkMotion>>(activeTrees.size).also { map = it }
+                    target[tree] = MultiBodyQueries.linkMotions(articulatedSpace, tree)
+                }
+                map
+            } else {
+                null
             }
             val bodies = LinkedHashMap<PhysicsCollisionObject, BodyFrame>(bodyCapacity)
             val byId = LinkedHashMap<Long, BodyFrame>(bodyCapacity)
             val activation = ArrayList<net.minecraft.world.phys.AABB>(bodyCapacity.coerceAtMost(64))
+            timing.bodyCount += skippedTerrainCount
+            timing.staticBodyCount += skippedTerrainCount
+            timing.terrainBodyCount += skippedTerrainCount
             collisionObjects.forEach { body ->
-                val linkMotion = if (linkMotions != null && body is MultiBodyCollider) {
-                    linkMotions.getValue(body.multiBody)[body.linkIndex() + 1]
+                val isDynamicSleeping = !body.isStatic && !body.isActive
+                val frame = if (isDynamicSleeping) {
+                    val cached = sleepingBodyFrames[body]
+                    if (cached != null && !cached.active && cached.colliding == body.isColliding &&
+                        cached.activationState == body.activationState
+                    ) {
+                        cached
+                    } else {
+                        val captured = body.captureFrame(articulatedSpace != null, null, captureScratch)
+                        sleepingBodyFrames[body] = captured
+                        captured
+                    }
                 } else {
-                    null
+                    sleepingBodyFrames.remove(body)
+                    val linkMotion = if (linkMotions != null && body is MultiBodyCollider) {
+                        linkMotions[body.multiBody]?.get(body.linkIndex() + 1)
+                    } else {
+                        null
+                    }
+                    body.captureFrame(articulatedSpace != null, linkMotion, captureScratch)
                 }
-                val frame = body.captureFrame(articulatedSpace != null, linkMotion)
                 bodies[body] = frame
                 byId[frame.bodyId] = frame
                 timing.bodyCount++
@@ -440,8 +510,10 @@ open class PhysicsLevel(
                 if (body.isStatic) timing.staticBodyCount++
                 if (body is PhysicsRigidBody && body.isKinematic) timing.kinematicBodyCount++
                 if (body.collisionGroup and CollisionGroups.TERRAIN != 0) timing.terrainBodyCount++
-                val requestsTerrain = body.collideWithGroups and CollisionGroups.DRIVABLE != 0 ||
-                    body.collisionGroup and CollisionGroups.CHASSIS != 0
+                // 仅当碰撞体确实需要原生 TERRAIN/DRIVABLE 方块刚体时才激活原生方块碰撞区段；
+                // 使用局部 TERRAIN_MESH 的履带/轮式载具已通过 requestRegion(..., requireCollisionBodies = false)
+                // 维持区段几何快照，不再重复激活无消费者的原生方块刚体。
+                val requestsTerrain = body.collideWithGroups and CollisionGroups.DRIVABLE != 0
                 if ((!body.isStatic || (body is PhysicsRigidBody && body.isKinematic)) && requestsTerrain) {
                     activation.add(frame.boundingBox.expandTowards(frame.linearVelocity.scale(0.5)))
                 }
@@ -538,6 +610,7 @@ open class PhysicsLevel(
         // Remove from the native world first. If that throws, keep the
         // registration so teardown can retry instead of forgetting the object.
         if (body.isInWorld) space.removeCollisionObject(body)
+        sleepingBodyFrames.remove(body)
         registeredBodies.remove(body)
         body.owner = null
         body.clearSparkRuntime()
@@ -661,7 +734,8 @@ open class PhysicsLevel(
         val timing = activeStepTiming
         val started = if (timing == null) 0L else System.nanoTime()
         try {
-            space.pcoList.forEach { body ->
+            val activeBodies = (space as? ManagedPhysicsSpace)?.nonTerrainObjects?.toList() ?: space.pcoList
+            activeBodies.forEach { body ->
                 body.isColliding = false
                 body.triggerBodyEvent(PhysicsBodyEvent.Tick)
                 body.triggerBodyEvent(PhysicsBodyEvent.PhysicsTick.Pre)
@@ -682,7 +756,8 @@ open class PhysicsLevel(
         val started = if (timing == null) 0L else System.nanoTime()
         try {
             space.publishResolvedContacts(this)
-            space.pcoList.forEach {
+            val activeBodies = (space as? ManagedPhysicsSpace)?.nonTerrainObjects?.toList() ?: space.pcoList
+            activeBodies.forEach {
                 it.triggerBodyEvent(PhysicsBodyEvent.PhysicsTick.Post)
                 if (timing != null) timing.postCallbackBodyVisits++
             }
@@ -764,6 +839,7 @@ open class PhysicsLevel(
         try {
             worldRebuildParticipants.forEach { it.beforeDestroy() }
             val trees = (spaceOrNull() as? MultiBodySpace)?.multiBodyList?.toList().orEmpty()
+            sleepingBodyFrames.clear()
             if (::space.isInitialized) space.destroy()
             worldEpoch.incrementAndGet()
             space = createWorld()
@@ -972,7 +1048,7 @@ open class PhysicsLevel(
         } finally {
             solverSubsteps.close()
             solverIterations.close()
-            stepSeconds = 1f / TPS
+            stepSeconds = baseStepSeconds.toFloat()
             postStepListeners.clear()
             worldRebuildParticipants.clear()
             immediateTasks.clear()
@@ -1008,7 +1084,7 @@ open class PhysicsLevel(
         }
 
         val currentWorld = spaceOrNull()
-        if (currentWorld != null) {
+        if (currentWorld != null && terrainManagerLazy.isInitialized()) {
             attempt("terrain") { terrainManager.destroyCollisionSpace(currentWorld) }
         }
         registeredJoints.toList().forEach { joint ->
@@ -1031,7 +1107,9 @@ open class PhysicsLevel(
         if (currentWorld != null) {
             attempt("world") { currentWorld.destroy() }
         }
-        attempt("block shape") { blockShapeManager.clear() }
+        if (blockShapeManagerLazy.isInitialized()) {
+            attempt("block shape") { blockShapeManager.clear() }
+        }
 
         if (failures.isNotEmpty()) {
             val primary = failures.first()

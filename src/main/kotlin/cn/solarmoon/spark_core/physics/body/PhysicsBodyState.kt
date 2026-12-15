@@ -3,8 +3,12 @@ package cn.solarmoon.spark_core.physics.body
 import cn.solarmoon.spark_core.physics.articulation.MultiBodyQueries
 import cn.solarmoon.spark_core.physics.toMinecraft
 import cn.solarmoon.spark_core.physics.toMinecraftAabb
+import com.jme3.bounding.BoundingBox
 import com.jme3.bullet.collision.PhysicsCollisionObject
 import com.jme3.bullet.objects.PhysicsRigidBody
+import com.jme3.math.Quaternion
+import com.jme3.math.Vector3f
+import com.simsilica.mathd.Vec3d
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
 import org.joml.Quaternionf
@@ -66,16 +70,30 @@ data class BodyFrame(
     )
 }
 
+/** 物理线程复用的可写暂存缓冲，消除每物体每步 captureFrame 的临时 JME 包装对象分配。 */
+internal class FrameCaptureScratch {
+    val posDp = Vec3d()
+    val posSp = Vector3f()
+    val rot = Quaternion()
+    val linDp = Vec3d()
+    val angDp = Vec3d()
+    val linSp = Vector3f()
+    val angSp = Vector3f()
+    val bbox = BoundingBox()
+}
+
 internal fun PhysicsCollisionObject.captureFrame(
     doublePrecision: Boolean,
     linkMotion: MultiBodyQueries.LinkMotion?,
+    scratch: FrameCaptureScratch? = null,
 ): BodyFrame {
     val position = if (doublePrecision) {
-        getPhysicsLocationDp(null).let { Vec3(it.x, it.y, it.z) }
+        val p = getPhysicsLocationDp(scratch?.posDp)
+        Vec3(p.x, p.y, p.z)
     } else {
-        getPhysicsLocation(null).toMinecraft()
+        getPhysicsLocation(scratch?.posSp).toMinecraft()
     }
-    val rotation = getPhysicsRotation(null)
+    val rotation = getPhysicsRotation(scratch?.rot)
     val rigid = this as? PhysicsRigidBody
     // Libbulletjme asserts when velocity is read from a static body; terrain and
     // pinned rigid bodies have no sampled motion.
@@ -83,16 +101,20 @@ internal fun PhysicsCollisionObject.captureFrame(
     val angular: Vec3
     when {
         linkMotion != null -> {
-            linear = linkMotion.linear().let { Vec3(it.x(), it.y(), it.z()) }
-            angular = linkMotion.angular().let { Vec3(it.x(), it.y(), it.z()) }
+            val lv = linkMotion.linear()
+            val av = linkMotion.angular()
+            linear = Vec3(lv.x(), lv.y(), lv.z())
+            angular = Vec3(av.x(), av.y(), av.z())
         }
         rigid != null && rigid.isDynamic -> {
             if (doublePrecision) {
-                linear = rigid.getLinearVelocityDp(null).let { Vec3(it.x, it.y, it.z) }
-                angular = rigid.getAngularVelocityDp(null).let { Vec3(it.x, it.y, it.z) }
+                val lv = rigid.getLinearVelocityDp(scratch?.linDp)
+                val av = rigid.getAngularVelocityDp(scratch?.angDp)
+                linear = Vec3(lv.x, lv.y, lv.z)
+                angular = Vec3(av.x, av.y, av.z)
             } else {
-                linear = rigid.getLinearVelocity(null).toMinecraft()
-                angular = rigid.getAngularVelocity(null).toMinecraft()
+                linear = rigid.getLinearVelocity(scratch?.linSp).toMinecraft()
+                angular = rigid.getAngularVelocity(scratch?.angSp).toMinecraft()
             }
         }
         else -> {
@@ -107,7 +129,7 @@ internal fun PhysicsCollisionObject.captureFrame(
         rotationY = rotation.y,
         rotationZ = rotation.z,
         rotationW = rotation.w,
-        boundingBox = boundingBox(null).toMinecraftAabb(),
+        boundingBox = boundingBox(scratch?.bbox).toMinecraftAabb(),
         active = isActive,
         colliding = isColliding,
         contactResponse = isContactResponse,

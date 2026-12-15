@@ -4,6 +4,7 @@
 #include "BulletCollision/NarrowPhaseCollision/btPersistentManifold.h"
 #include "BulletCollision/CollisionShapes/btCollisionShape.h"
 #include "BulletDynamics/ConstraintSolver/btSolverBody.h"
+#include "BulletDynamics/ConstraintSolver/btTypedConstraint.h"
 #include "BulletDynamics/Dynamics/btRigidBody.h"
 #include "BulletDynamics/Featherstone/btMultiBodyConstraint.h"
 #include "BulletDynamics/Featherstone/btMultiBodyLinkCollider.h"
@@ -24,6 +25,7 @@ struct MaterialTreeLoad {
     btMultiBody& tree;
     std::vector<btScalar> impulse;
     std::vector<btScalar> transportRate;
+    bool transportsBase = false;
 
     // For a floating assembly this includes integrated external and slider
     // impulses and the change of momentum coordinates between stage poses.
@@ -49,7 +51,8 @@ struct MaterialTreeLoad {
         // The split velocity contributes only to position integration.
         // Each mean rate comes from the accepted phase trajectories.
         std::vector<btScalar> split(delta.size());
-        for (int dof = floatingMomentum.empty() ? 6 : 0; dof < int(delta.size()); ++dof) {
+        const size_t firstDof = transportsBase || !floatingMomentum.empty() ? 0 : 6;
+        for (size_t dof = firstDof; dof < delta.size(); ++dof) {
             const auto momentumRate = tree.getVelocityVector()[dof] + tree.getDeltaVelocityVector()[dof];
             split[dof] = transportRate[dof] - momentumRate;
         }
@@ -99,6 +102,7 @@ class MaterialTrialInstall {
     TrialRigidResponses rigidResponses;
     RigidPhaseMotions phaseMotions;
     std::unordered_set<const btMultiBodyConstraint*> rows;
+    std::unordered_set<const btTypedConstraint*> rigidRows;
     std::unordered_set<const btCollisionObject*> objects;
 
     struct Batch {
@@ -131,10 +135,11 @@ class MaterialTrialInstall {
 
 public:
     MaterialTrialInstall(const btCollisionWorld& world, const std::vector<MaterialTreeLoad>& loads,
-                         const std::vector<btMultiBodyConstraint*>& constraints, TrialRigidResponses responses,
+                         const std::vector<btMultiBodyConstraint*>& constraints,
+                         const std::vector<btTypedConstraint*>& rigidConstraints, TrialRigidResponses responses,
                          RigidPhaseMotions motions)
         : previous(current), rigidResponses(std::move(responses)), phaseMotions(std::move(motions)),
-          rows(constraints.begin(), constraints.end()) {
+          rows(constraints.begin(), constraints.end()), rigidRows(rigidConstraints.begin(), rigidConstraints.end()) {
         for (const auto& load : loads) {
             pending.emplace(&load.tree, &load);
         }
@@ -150,7 +155,24 @@ public:
     MaterialTrialInstall& operator=(const MaterialTrialInstall&) = delete;
 
     bool applied() const {
-        return pending.empty() && rigidResponses.empty() && phaseMotions.empty() && rows.empty();
+        return pending.empty() && rigidResponses.empty() && phaseMotions.empty() && rows.empty() && rigidRows.empty();
+    }
+
+    static void retainUnsolvedJoints(btTypedConstraint**& constraints, int& count,
+                                     std::vector<btTypedConstraint*>& unsolved) {
+        if (!current || current->rigidRows.empty() || count == 0) {
+            return;
+        }
+        for (int i = 0; i < count; ++i) {
+            auto* joint = constraints[i];
+            if (!current->rigidRows.erase(joint)) {
+                unsolved.push_back(joint);
+            }
+        }
+        if (unsolved.size() != size_t(count)) {
+            constraints = unsolved.data();
+            count = int(unsolved.size());
+        }
     }
 
     static void transportRigidBody(const btRigidBody& body, btTransform& predicted) {
@@ -185,12 +207,9 @@ public:
     }
 
     static bool consume(btCollisionObject** bodies, int bodyCount, btMultiBodyConstraint** constraints,
-                        int constraintCount, btPersistentManifold** manifolds, int manifoldCount, int rigidConstraints) {
+                        int constraintCount, btPersistentManifold** manifolds, int manifoldCount) {
         if (!current) {
             return false;
-        }
-        if (rigidConstraints) {
-            throw std::logic_error("Unprepared rigid constraint in material solver batch");
         }
         auto& trial = *current;
         Batch batch;
@@ -245,10 +264,10 @@ public:
     bool applied() const { return installed; }
 
     static bool consume(btCollisionObject** bodies, int bodyCount, btMultiBodyConstraint** constraints,
-                        int constraintCount, btPersistentManifold** manifolds, int manifoldCount, int rigidConstraints) {
+                        int constraintCount, btPersistentManifold** manifolds, int manifoldCount) {
         if (!current) {
             return MaterialTrialInstall::consume(bodies, bodyCount, constraints, constraintCount,
-                                                 manifolds, manifoldCount, rigidConstraints);
+                                                 manifolds, manifoldCount);
         }
         auto& step = *current;
         if (step.consumed.empty()) {
@@ -268,7 +287,7 @@ public:
                            constraints + constraintCount) {
             return false;
         }
-        if (rigidConstraints || size_t(constraintCount) != step.consumed.size() ||
+        if (size_t(constraintCount) != step.consumed.size() ||
             (constraintCount && !std::is_permutation(constraints, constraints + constraintCount, step.consumed.begin()))) {
             throw std::logic_error("Unexpected bilateral rows in the prepared material island");
         }
