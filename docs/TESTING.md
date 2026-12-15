@@ -1,5 +1,13 @@
 # 测试与诊断
 
+## 2026-12-16 双精度发行库和旧版测试库分开验证
+
+`03d8963` 的 r10 双端库未替换。普通测试使用 `-ParticulationNativeRoot=build/staged-articulation-natives-r10-all` 和匹配的 `-PruntimeRowsLibrary`，199/199 通过。r10 四个 Linux 测试库来自同次原生构建，其 Bullet 和 API 与交付哈希一致。运行 `articulationPrecisionTest --tests '*MultiBody*Test' --tests '*MixedWorldPrecisionTest'` 通过 20/20。
+
+全量精度测试依赖生产版本未打包的旧版材料接口。直接在 r10 上运行时 126/164 失败。单独使用 `scripts/build-articulation-natives.sh --platform linux --build-dir <临时目录> --output-dir <独立输出> -- -DARTICULATION_LEGACY_D7=ON`，分别向精度测试传入该构建的 Bullet、Rows、State 和 API 路径。修正补丁 0004 与 0003 的上下文冲突后，首次兼容库 163/164，独立刚体关节与 16 对结构共存时触发安装失败。原场景设 `SPARK_PHYSICS_THREADS=1` 通过。安装事务保存在线程局部存储，跨线程分派的刚体岛无法消费待安装关节。`a62583f` 在旧版安装作用域内保留发起线程，恢复默认线程数，原全套 164/164 通过。该作用域只在旧版构建编译，默认 r10 不含此分支。
+
+本机证据目录 `/var/tmp/sbw-dec16-d2RkIgRR/` 中保存 coretest、isolated-thread1、core-legacy-test4、precision-final-legacy 和 r10-test 记录。两套制品的结果独立解读。
+
 ## 材料接触切向速度
 
 2026-11-29，双精度库 `4873072b` 定向 CTest 2/2，JNI 149/149。
