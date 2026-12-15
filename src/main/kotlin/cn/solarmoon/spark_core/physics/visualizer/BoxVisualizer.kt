@@ -1,0 +1,44 @@
+package cn.solarmoon.spark_core.physics.visualizer
+
+import cn.solarmoon.spark_core.physics.body.isColliding
+import cn.solarmoon.spark_core.physics.level.PhysicsLevel
+import cn.solarmoon.spark_core.physics.mesh.BoxShapeMesh
+import com.jme3.bullet.collision.PhysicsCollisionObject
+import com.jme3.bullet.collision.shapes.BoxCollisionShape
+import com.jme3.bullet.collision.shapes.CollisionShape
+import com.mojang.blaze3d.vertex.PoseStack
+import net.minecraft.client.Minecraft
+import net.minecraft.client.renderer.MultiBufferSource
+import net.minecraft.client.renderer.RenderType
+import net.minecraft.world.phys.Vec3
+import org.joml.Matrix4f
+import java.awt.Color
+
+class BoxVisualizer : ShapeVisualizer {
+    val mesh = BoxShapeMesh()
+
+    override fun render(
+        level: PhysicsLevel,
+        body: PhysicsCollisionObject,
+        transform: Matrix4f,
+        shape: CollisionShape,
+        mc: Minecraft,
+        camPos: Vec3,
+        poseStack: PoseStack,
+        bufferSource: MultiBufferSource,
+        partialTicks: Float,
+    ) {
+        if (shape is BoxCollisionShape) {
+            val mesh = mesh.update(shape)
+            val buffer = bufferSource.getBuffer(RenderType.lines())
+            val pose = poseStack.last()
+            val edges = mesh.edgesOrder
+            val color = if (body.isColliding) Color.RED.rgb else Color.WHITE.rgb
+            for (i in edges.indices step 2) {
+                val from = mesh.getWorldVertexPosition(edges[i], transform)
+                val to = mesh.getWorldVertexPosition(edges[i + 1], transform)
+                buffer.emitLineSegment(pose, from, to, color)
+            }
+        }
+    }
+}

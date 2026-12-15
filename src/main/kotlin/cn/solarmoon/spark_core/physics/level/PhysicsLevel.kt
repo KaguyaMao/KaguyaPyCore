@@ -134,7 +134,60 @@ open class PhysicsLevel(
     /** 物理线程私有的休眠碰撞体不可变帧缓存与 scratch 缓冲（P4a 休眠车辆零 JNI 采集）。 */
     private val captureScratch = FrameCaptureScratch()
     private val sleepingBodyFrames = java.util.IdentityHashMap<PhysicsCollisionObject, BodyFrame>()
+    /** 物理线程私有的求解前速度缓存（零堆分配复用，供 ResolvedContact 精确计算多体/刚体闭合速度）。 */
+    private val preStepMotions = HashMap<Long, PreStepBodyMotion>(32)
+    private val preStepMotionPool = ArrayList<PreStepBodyMotion>(32)
+    private val preStepScratch9 = DoubleArray(9)
+    private val preStepOriginDp = com.simsilica.mathd.Vec3d()
+    private val preStepLinearDp = com.simsilica.mathd.Vec3d()
+    private val preStepAngularDp = com.simsilica.mathd.Vec3d()
+    private val preStepOriginSp = Vector3f()
+    private val preStepLinearSp = Vector3f()
+    private val preStepAngularSp = Vector3f()
+    /** 惰性创建的只读查询快照世界（对齐 SparkCore 1.0.1051；无人访问时零内存零 CPU 开销）。 */
+    private val worldSnapshotLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) { WorldSnapshot() }
+    val worldSnapshot: WorldSnapshot by worldSnapshotLazy
+    internal val isWorldSnapshotInitialized: Boolean get() = worldSnapshotLazy.isInitialized()
     @Volatile private var physicsThread: Thread? = null
+
+    internal fun activePreStepMotions(): Map<Long, PreStepBodyMotion>? =
+        if (preStepMotions.isEmpty()) null else preStepMotions
+
+    internal fun contactMotionScratch9(): DoubleArray = preStepScratch9
+
+    private fun capturePreStepMotions(activeSpace: PhysicsSpace, activeBodies: Collection<PhysicsCollisionObject>) {
+        preStepMotions.clear()
+        var anyResolvedListener = false
+        for (body in activeBodies) {
+            if (!body.isStatic && body.isActive && body.hasBodyEventListeners<PhysicsBodyEvent.ResolvedContact>()) {
+                anyResolvedListener = true
+                break
+            }
+        }
+        if (!anyResolvedListener) return
+        val dp = activeSpace is MultiBodySpace
+        var poolIndex = 0
+        for (body in activeBodies) {
+            if (body.isStatic || !body.isActive) continue
+            val slot = if (poolIndex < preStepMotionPool.size) {
+                preStepMotionPool[poolIndex]
+            } else {
+                PreStepBodyMotion().also { preStepMotionPool.add(it) }
+            }
+            if (capturePreStepBodyMotion(
+                    body, dp, slot, preStepScratch9,
+                    preStepOriginDp, preStepLinearDp, preStepAngularDp,
+                    preStepOriginSp, preStepLinearSp, preStepAngularSp,
+                )
+            ) {
+                val nativeId = body.nativeId()
+                if (nativeId != 0L) {
+                    preStepMotions[nativeId] = slot
+                    poolIndex++
+                }
+            }
+        }
+    }
 
     private lateinit var space: PhysicsSpace
 
@@ -602,7 +655,12 @@ open class PhysicsLevel(
     private fun addBodyNow(body: PhysicsCollisionObject) {
         assertPhysicsThread()
         requireVehicleOwner(body)
-        if (registeredBodies.add(body) && !body.isInWorld) space.addCollisionObject(body)
+        if (registeredBodies.add(body) && !body.isInWorld) {
+            space.addCollisionObject(body)
+            if (isWorldSnapshotInitialized && body is PhysicsRigidBody) {
+                worldSnapshot.markAdd(body)
+            }
+        }
     }
 
     private fun removeBodyNow(body: PhysicsCollisionObject) {
@@ -610,6 +668,9 @@ open class PhysicsLevel(
         // Remove from the native world first. If that throws, keep the
         // registration so teardown can retry instead of forgetting the object.
         if (body.isInWorld) space.removeCollisionObject(body)
+        if (isWorldSnapshotInitialized && body is PhysicsRigidBody) {
+            worldSnapshot.markRemove(body)
+        }
         sleepingBodyFrames.remove(body)
         registeredBodies.remove(body)
         body.owner = null
@@ -745,6 +806,8 @@ open class PhysicsLevel(
             processTasks(PPhase.PRE)
             MinecraftForge.EVENT_BUS.post(PhysicsLevelTickEvent.Pre(this))
             requestEntities().forEach { MinecraftForge.EVENT_BUS.post(PhysicsEntityTickEvent(it)) }
+            val postTaskBodies = (space as? ManagedPhysicsSpace)?.nonTerrainObjects?.toList() ?: space.pcoList
+            capturePreStepMotions(space, postTaskBodies)
         } finally {
             if (timing != null) timing.preCallbackNanos += System.nanoTime() - started
         }
@@ -755,7 +818,11 @@ open class PhysicsLevel(
         if (timing != null) timing.reachedPostTick = true
         val started = if (timing == null) 0L else System.nanoTime()
         try {
-            space.publishResolvedContacts(this)
+            try {
+                space.publishResolvedContacts(this)
+            } finally {
+                preStepMotions.clear()
+            }
             val activeBodies = (space as? ManagedPhysicsSpace)?.nonTerrainObjects?.toList() ?: space.pcoList
             activeBodies.forEach {
                 it.triggerBodyEvent(PhysicsBodyEvent.PhysicsTick.Post)
@@ -1109,6 +1176,9 @@ open class PhysicsLevel(
         }
         if (blockShapeManagerLazy.isInitialized()) {
             attempt("block shape") { blockShapeManager.clear() }
+        }
+        if (worldSnapshotLazy.isInitialized()) {
+            attempt("world snapshot") { worldSnapshot.reset() }
         }
 
         if (failures.isNotEmpty()) {

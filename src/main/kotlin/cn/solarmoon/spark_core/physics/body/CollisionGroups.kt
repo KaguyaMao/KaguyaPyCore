@@ -15,5 +15,9 @@ object CollisionGroups {
     /** Terrain group mask for drivable ground. Terrain collision is exactly the
      * Minecraft block collision geometry; there are no generated wedges. */
     const val DRIVABLE = TERRAIN
+    /** 投射物碰撞组（1.20.1 分配在独立高位，避免与 CHASSIS/WHEEL/TRACK_LINK 及 SBW 自定义位冲突）。 */
+    const val PROJECTILE = 1 shl 20
+    /** 参与 WorldSnapshot 追踪的碰撞组。 */
+    val SNAPSHOT_TRACKED = setOf(PHYSICS_BODY, PAWN, CHASSIS, WHEEL, PROJECTILE)
     const val ALL = -1
 }

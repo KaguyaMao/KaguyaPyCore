@@ -232,6 +232,49 @@ Java_cn_solarmoon_spark_1core_physics_body_ContactSnapshotKt_readDoubleManifoldP
     }
 }
 
+// Zero-allocation read of a btMultiBodyLinkCollider's double-precision world CoM position,
+// world linear velocity, and world angular velocity into a caller-owned length-9 buffer.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_cn_solarmoon_spark_1core_physics_body_ContactSnapshotKt_readMultiBodyColliderMotion(
+    JNIEnv* env, jclass, jlong colliderId, jdoubleArray out9) {
+    try {
+        if (sizeof(btScalar) != sizeof(jdouble) || !colliderId || !out9 || env->GetArrayLength(out9) < 9) {
+            return JNI_FALSE;
+        }
+        const auto* collider = reinterpret_cast<const btMultiBodyLinkCollider*>(colliderId);
+        const btMultiBody* tree = collider->m_multiBody;
+        if (!tree) {
+            return JNI_FALSE;
+        }
+        const int link = collider->m_link;
+        if (link < -1 || link >= tree->getNumLinks()) {
+            return JNI_FALSE;
+        }
+        const btVector3 origin = link < 0
+            ? tree->getBasePos()
+            : tree->localPosToWorld(link, btVector3(0, 0, 0));
+        btVector3 localOmega;
+        btVector3 localLinear;
+        computeLinkLocalVelocity(*tree, link, localOmega, localLinear);
+        const btVector3 omega = link < 0 ? tree->getBaseOmega() : tree->localDirToWorld(link, localOmega);
+        const btVector3 linear = link < 0 ? tree->getBaseVel() : tree->localDirToWorld(link, localLinear);
+        const double values[9] = {
+            origin[0], origin[1], origin[2],
+            linear[0], linear[1], linear[2],
+            omega[0], omega[1], omega[2]
+        };
+        for (int i = 0; i < 9; ++i) {
+            if (!std::isfinite(values[i])) {
+                return JNI_FALSE;
+            }
+        }
+        env->SetDoubleArrayRegion(out9, 0, 9, values);
+        return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
+    } catch (...) {
+        return JNI_FALSE;
+    }
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Java_cn_solarmoon_spark_1core_physics_articulation_ArticulationNative_scalarBytes(JNIEnv*, jclass) {
     return sizeof(btScalar);

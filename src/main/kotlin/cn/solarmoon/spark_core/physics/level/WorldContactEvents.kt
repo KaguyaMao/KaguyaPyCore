@@ -153,6 +153,8 @@ internal class WorldContactEvents(private val level: PhysicsLevel) {
 internal fun PhysicsSpace.publishResolvedContacts(level: PhysicsLevel) {
     val frame = level.tickCount
     val stamp = level.substepStamp
+    val preStepMotions = level.activePreStepMotions()
+    val scratch9 = level.contactMotionScratch9()
     val phasePairs = (this as? MultiBodySpace)?.publishPhaseContacts(frame, stamp)
     for (manifold in listManifoldIds()) {
         val idA = PersistentManifolds.getBodyAId(manifold)
@@ -165,7 +167,10 @@ internal fun PhysicsSpace.publishResolvedContacts(level: PhysicsLevel) {
         val wantsB = bodyB.hasBodyEventListeners<PhysicsBodyEvent.ResolvedContact>()
         if (!wantsA && !wantsB) continue
         for (point in PersistentManifolds.listPointIds(manifold)) {
-            dispatchResolvedContactPoint(this, point, bodyA, bodyB, wantsA, wantsB, frame, stamp)
+            dispatchResolvedContactPoint(
+                this, point, bodyA, bodyB, wantsA, wantsB, frame, stamp,
+                preStepMotions, scratch9,
+            )
         }
     }
 }
