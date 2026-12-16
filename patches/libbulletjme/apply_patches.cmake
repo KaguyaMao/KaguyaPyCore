@@ -40,7 +40,7 @@ function(libbulletjme_prepare_patched_sources upstream_root output_root)
     endforeach()
 
     # Create an isolated temporary git repository inside stage_dir so git apply never walks
-    # upward into KaguyaPyCore's own .git directory when build/ sits inside the repo.
+    # upward into SparkCore's own .git directory when build/ sits inside the repo.
     execute_process(
         COMMAND "${LIBBULLETJME_GIT_EXECUTABLE}" init -q
         WORKING_DIRECTORY "${stage_dir}"

@@ -7,7 +7,7 @@ index d6ff530..2055a3b 100644
 --- a/src/main/native/bullet3/BulletDynamics/Featherstone/btMultiBodyConstraintSolver.cpp
 +++ b/src/main/native/bullet3/BulletDynamics/Featherstone/btMultiBodyConstraintSolver.cpp
 @@ -1,6 +1,14 @@
- // Altered solver: KaguyaPyCore double-precision Featherstone patches (see patches/libbulletjme/).
+ // Altered solver: SparkCore double-precision Featherstone patches (see patches/libbulletjme/).
  #include <cstdint>
  #include <limits>
 +#include "material_witness_normalization.h"

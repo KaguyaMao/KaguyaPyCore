@@ -1,9 +1,9 @@
 ---
 name: Physics Core Support
-description: Maintain KaguyaPyCore's thread-safe Bullet API, generic dynamic TrackRun, voxel/AABB terrain collision, snapshots, and lifecycle consumed by SuperbWarfare tracked vehicles.
+description: Maintain SparkCore's thread-safe Bullet API, generic dynamic TrackRun, voxel/AABB terrain collision, snapshots, and lifecycle consumed by SuperbWarfare tracked vehicles.
 ---
 
-# KaguyaPyCore 核心物理支持技能
+# SparkCore 核心物理支持技能
 
 开始前阅读根目录 `AGENTS.md` 与 `README.md`，核对当前工作区状态。
 
@@ -47,6 +47,6 @@ description: Maintain KaguyaPyCore's thread-safe Bullet API, generic dynamic Tra
 
 ## 交付记录
 
-每次核心 API、单位、线程或地形行为改变，核验 KaguyaPyCore commit、SBW 适配影响、测试命令与平台/native 结果；过程记录仅保存在本地被忽略目录，不得纳入仓库提交。
+每次核心 API、单位、线程或地形行为改变，核验 SparkCore commit、SBW 适配影响、测试命令与平台/native 结果；过程记录仅保存在本地被忽略目录，不得纳入仓库提交。
 
 不要把构建产物、Maven cache、游戏运行目录、本地 docs/records 或 MCP SQLite 加入仓库。

@@ -1,6 +1,6 @@
 # External Libbulletjme Patch Set
 
-KaguyaPyCore never commits a modified copy of upstream Libbulletjme or Bullet 3.
+SparkCore never commits a modified copy of upstream Libbulletjme or Bullet 3.
 Instead, the double-precision articulation native libraries (`libbulletjme` and
 `libarticulation_api`) are built from a strictly read-only pinned upstream archive
 plus the ordered unified diff patches in this directory.

@@ -1,6 +1,6 @@
 ---
 name: report-root-cause
-description: 在 SuperbWarfare 或 KaguyaPyCore 排查和修复错误时使用，覆盖用户反馈、开发中发现的异常、构建或启动失败、测试失败和性能回退。修复前向用户解释根因及证据，交付时报告修复与验证结果。
+description: 在 SuperbWarfare 或 SparkCore 排查和修复错误时使用，覆盖用户反馈、开发中发现的异常、构建或启动失败、测试失败和性能回退。修复前向用户解释根因及证据，交付时报告修复与验证结果。
 ---
 
 # 错误调查与根因汇报

@@ -1,6 +1,6 @@
 ---
 name: Physics Core Testing
-description: Run and record KaguyaPyCore T0/T1 native Bullet tests for threading, terrain AABBs, TrackRun constraints, lifecycle, and snapshot interpolation.
+description: Run and record SparkCore T0/T1 native Bullet tests for threading, terrain AABBs, TrackRun constraints, lifecycle, and snapshot interpolation.
 ---
 
 # 核心物理测试技能

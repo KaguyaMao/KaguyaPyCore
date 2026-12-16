@@ -1,6 +1,6 @@
 ---
 name: Track Run API
-description: Implement, review, or test KaguyaPyCore's generic dynamic track-run API: link bodies, pin/hinge joints, owner lifecycle, collision filtering, and immutable snapshots.
+description: Implement, review, or test SparkCore's generic dynamic track-run API: link bodies, pin/hinge joints, owner lifecycle, collision filtering, and immutable snapshots.
 ---
 
 # 通用 TrackRun API 技能

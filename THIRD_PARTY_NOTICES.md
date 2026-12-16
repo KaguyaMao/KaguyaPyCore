@@ -7,7 +7,7 @@ embedded.
 Optional `-articulation` builds additionally include double-precision native
 binaries compiled from pinned Libbulletjme 23.2.0 (commit
 `f06cb29c87745558de04482e716a4aff7238807d`) with explicitly marked external
-patches in `patches/libbulletjme/` plus KaguyaPyCore C++ extensions under
+patches in `patches/libbulletjme/` plus SparkCore C++ extensions under
 `src/main/native/articulation/`. Upstream source files are not modified in
 place, and altered binaries are clearly separated under `natives/articulation/`.
 
