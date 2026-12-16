@@ -5,13 +5,7 @@ description: Run and record KaguyaPyCore T0/T1 native Bullet tests for threading
 
 # 核心物理测试技能
 
-先阅读：
-
-1. `docs/TESTING.md`
-2. `docs/CORE_SCOPE.md`
-3. `docs/TRACK_RUN_API.md`
-4. `docs/PHYSICS_INTERPOLATION.md`
-5. `SuperbWarfare:docs/physics/TEST_MATRIX.md`
+开始前阅读根目录 `AGENTS.md` 与 `README.md`。
 
 ## 命令
 
@@ -66,5 +60,4 @@ jar tf build/libs/spark_core-1.20.1-1.0.0.jar
 
 ## 记录
 
-向 `SuperbWarfare:docs/physics/records/events.jsonl` 追加 `core_commit` 和测试结果。
-MCP 不可用时 `mcp_sync=unavailable`。
+测试结果与过程记录仅保留在本地被忽略目录或在回复中向用户汇报，不得提交 `docs/` 或 `records/` 入库。

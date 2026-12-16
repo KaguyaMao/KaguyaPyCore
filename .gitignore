@@ -10,5 +10,12 @@ out/
 # Kotlin incremental build state produced by the Gradle plugin.
 .kotlin/
 
-# Rebuildable local physics MCP index. Source of truth stays in the consumer repository.
+# Rebuildable local physics MCP index. Source of truth stays local only.
 .local/physics-mcp/
+
+# Local documentation and diagnostic records (never commit).
+/docs/
+/plan.md
+/PROMPT.md
+/src/test/native/articulation/PLANAR_PROBE.md
+/src/test/native/articulation/ROOT_CAUSE_DIAGNOSTICS.md

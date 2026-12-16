@@ -5,16 +5,7 @@ description: Maintain KaguyaPyCore's thread-safe Bullet API, generic dynamic Tra
 
 # KaguyaPyCore 核心物理支持技能
 
-先阅读：
-
-1. `docs/CORE_SCOPE.md`
-2. `docs/ARCHITECTURE.md`
-3. `docs/THREADING_AND_LIFECYCLE.md`
-4. `docs/TERRAIN_COLLISION.md`
-5. `docs/PHYSICS_API.md`
-6. `docs/TRACK_RUN_API.md`
-7. `docs/PHYSICS_INTERPOLATION.md`
-8. `docs/TRACKED_VEHICLE_SUPPORT.md`
+开始前阅读根目录 `AGENTS.md` 与 `README.md`，核对当前工作区状态。
 
 ## 硬边界
 
@@ -23,7 +14,7 @@ description: Maintain KaguyaPyCore's thread-safe Bullet API, generic dynamic Tra
 - 保持每 Level 一个物理线程、60 Hz、每 MC tick 三子步、单飞帧和不可变快照；不创建第二套
   全局物理世界或调度器。
 - 通用求解细分不得加快基础时钟：tickCount 保持 60 Hz，stepSeconds 对应每个原生 update；
-  力、接触和快照回调逐 update 执行，世界迭代统一请求，关闭时释放 owner 请求。见 `docs/SOLVER_CONTRACT.md`。
+  力、接触和快照回调逐 update 执行，世界迭代统一请求，关闭时释放 owner 请求。
 - 只提供通用 Bullet 能力：body/shape/joint、TrackRun、快照和插值。
 - 不实现车辆高度场、`LocalHeightField`、`TerrainSupportField`、`SUPPORT_PAIR`、
   `HEIGHT_FIELD`、`SLOPE`、`RUN_BLOCKS`、台阶辅助、车型驱动或渲染。
@@ -56,8 +47,6 @@ description: Maintain KaguyaPyCore's thread-safe Bullet API, generic dynamic Tra
 
 ## 交付记录
 
-每次核心 API、单位、线程或地形行为改变，记录 KaguyaPyCore commit、SBW 适配影响、测试命令、
-平台/native 结果，并追加 SuperbWarfare 仓库内 `docs/physics/records/events.jsonl`。
-跨仓库引用写成 `SuperbWarfare:docs/physics/records/events.jsonl`。
+每次核心 API、单位、线程或地形行为改变，核验 KaguyaPyCore commit、SBW 适配影响、测试命令与平台/native 结果；过程记录仅保存在本地被忽略目录，不得纳入仓库提交。
 
-不要把构建产物、Maven cache、游戏运行目录或 MCP SQLite 加入仓库。
+不要把构建产物、Maven cache、游戏运行目录、本地 docs/records 或 MCP SQLite 加入仓库。

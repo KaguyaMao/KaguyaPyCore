@@ -5,14 +5,7 @@ description: Implement, review, or test KaguyaPyCore's generic dynamic track-run
 
 # 通用 TrackRun API 技能
 
-先阅读：
-
-1. `docs/TRACK_RUN_API.md`
-2. `docs/CORE_SCOPE.md`
-3. `docs/PHYSICS_API.md`
-4. `docs/THREADING_AND_LIFECYCLE.md`
-5. `docs/TESTING.md`
-6. `SuperbWarfare:docs/physics/CORE_API_CONTRACT.md`
+开始前阅读根目录 `AGENTS.md` 与相关核心源码接口定义。
 
 ## 硬边界
 
@@ -51,5 +44,4 @@ description: Implement, review, or test KaguyaPyCore's generic dynamic track-run
 
 ## 记录
 
-API 版本、单位和语义变化记录到 `docs/TRACK_RUN_API.md`，并向
-`SuperbWarfare:docs/physics/records/events.jsonl` 追加带 `core_commit` 的事件。
+API 版本、单位和语义变化须在代码注释与单元测试中清晰锁定；过程记录仅保存在本地被忽略目录，不得纳入 Git 提交。
