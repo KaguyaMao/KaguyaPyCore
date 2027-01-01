@@ -1,0 +1,70 @@
+[workspace]
+members = [
+    "vendor/rapier/crates/rapier3d",
+    "crates/spark_rapier_core",
+    "crates/spark_rapier_jni",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.36.1"
+authors = ["Sébastien Crozet <sebcrozet@dimforge.com>", "SparkCore Contributors"]
+homepage = "https://rapier.rs"
+repository = "https://github.com/dimforge/rapier"
+categories = ["science", "game-development", "mathematics", "simulation"]
+license = "Apache-2.0"
+rust-version = "1.86"
+edition = "2024"
+
+[workspace.lints.clippy]
+needless_lifetimes = "allow"
+
+[workspace.dependencies]
+# Core math (from Rapier 0.36.1)
+nalgebra = { version = "0.35", default-features = false, features = ["macros"] }
+glamx = { version = "0.3.1", default-features = false }
+simba = { version = "0.10.2", default-features = false }
+num-traits = { version = "0.2", default-features = false }
+approx = { version = "0.5", default-features = false }
+
+# Parry
+parry3d = { version = "0.31.1", default-features = false, features = ["required-features"] }
+
+# Utilities
+arrayvec = { version = "0.7", default-features = false }
+bitflags = "2"
+bytemuck = { version = "1", features = ["derive"] }
+log = "0.4"
+thiserror = { version = "2", default-features = false }
+profiling = "1.0"
+static_assertions = "1"
+wide = { version = "1", default-features = false }
+web-time = "1.1"
+rayon = "1"
+serde = { version = "1", default-features = false, features = ["derive"] }
+
+# Dev
+bincode = "1"
+serde_json = "1"
+oorandom = { version = "11", default-features = false }
+tempfile = "3"
+
+# SparkCore crates
+rapier3d = { version = "0.36.1", path = "vendor/rapier/crates/rapier3d" }
+spark_rapier_core = { path = "crates/spark_rapier_core" }
+jni = "0.21"
+slotmap = "1.0"
+parking_lot = "0.12"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package.rapier3d]
+opt-level = 3

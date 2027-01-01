@@ -1,0 +1,16 @@
+[package]
+name = "spark_rapier_jni"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+name = "spark_rapier"
+crate-type = ["cdylib"]
+
+[dependencies]
+spark_rapier_core = { workspace = true }
+jni = { workspace = true }
+parking_lot = { workspace = true }
+slotmap = { workspace = true }
+log = { workspace = true }

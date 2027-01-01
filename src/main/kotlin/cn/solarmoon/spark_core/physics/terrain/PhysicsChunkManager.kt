@@ -140,9 +140,12 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
     }
 
     private inline fun forEachCoveredSection(box: AABB, action: (SectionPos) -> Unit) {
+        // 向下/向上多覆盖 1 格所在 Section：允许方块碰撞箱向下延伸（如贴合下层地形叠加层）
+        // 或向上超出格顶（如 1.5 格高围栏）跨 Section 边界伸入当前采样窗口时不被漏采。
+        // ACTIVATION_PADDING_BLOCKS = 2.0 已保证这些相邻 Section 同步构建并激活。
         for (x in TerrainSectionRange.indices(box.minX, box.maxX)) {
             for (z in TerrainSectionRange.indices(box.minZ, box.maxZ)) {
-                for (y in TerrainSectionRange.indices(box.minY, box.maxY)) {
+                for (y in TerrainSectionRange.indices(box.minY - 1.0, box.maxY + 1.0)) {
                     if (y < minSection || y >= maxSection) continue
                     action(SectionPos.of(x, y, z))
                 }
@@ -348,7 +351,12 @@ class PhysicsChunkManager(private val physicsLevel: PhysicsLevel) {
             if (dx < 0 && localX != 0) continue
             if (dx > 0 && localX != 15) continue
             if (dy < 0 && localY != 0) continue
-            if (dy > 0 && localY != 15) continue
+            // 正上方最多 5 格的上下文碰撞箱（如双格门、多格植物或贴合下方地形层下沉的方块）
+            // 可能随本方块变更而改变，故在 localY >= 11 时联动标脏正上方 Section。
+            if (dy > 0) {
+                val verticalSupportReach = dx == 0 && dz == 0 && localY >= 11
+                if (localY != 15 && !verticalSupportReach) continue
+            }
             if (dz < 0 && localZ != 0) continue
             if (dz > 0 && localZ != 15) continue
             affected.add(SectionPos.of(sectionX + dx, sectionY + dy, sectionZ + dz))

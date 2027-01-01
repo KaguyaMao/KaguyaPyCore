@@ -19,3 +19,8 @@ out/
 /PROMPT.md
 /src/test/native/articulation/PLANAR_PROBE.md
 /src/test/native/articulation/ROOT_CAUSE_DIAGNOSTICS.md
+
+# Local Rust/Rapier build artifacts and runtime extracted natives.
+native/rapier/target/
+.spark_core/
+*.tmp

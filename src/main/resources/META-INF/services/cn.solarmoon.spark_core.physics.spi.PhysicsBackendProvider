@@ -1,0 +1,2 @@
+cn.solarmoon.spark_core.physics.backend.rapier.RapierBackendProvider
+cn.solarmoon.spark_core.physics.backend.legacy_bullet.LegacyBulletBackendProvider

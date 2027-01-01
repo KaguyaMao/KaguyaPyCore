@@ -83,6 +83,10 @@ mixin {
 }
 
 tasks.named('compileJava', JavaCompile).configure { compileJava ->
+    // A Kotlin-only ABI change may invalidate javac but leave no Java source to process.
+    // MixinGradle cleans the old mappings first, so always rerun the processor with all mixins.
+    options.incremental = false
+    outputs.upToDateWhen { new File(compileJava.temporaryDir, "${mod_id}.refmap.json").isFile() }
     // MixinGradle writes outside JavaCompile's standard output directories.
     // Track the processor outputs and the renamed refmap used by the JAR.
     outputs.files(providers.provider {
@@ -101,6 +105,34 @@ sourceSets.main.resources {
     srcDir layout.buildDirectory.dir('generated/gametestResources')
     srcDir layout.buildDirectory.dir('generated/constraintRowsResources')
     srcDir layout.buildDirectory.dir('generated/articulationNativeResources')
+    srcDir layout.buildDirectory.dir('generated/rapierNativeResources')
+}
+
+tasks.register('stageRapierNatives') {
+    def prebuiltRoot = file('native/rapier/prebuilt')
+    def output = layout.buildDirectory.dir('generated/rapierNativeResources')
+    inputs.dir(prebuiltRoot).optional()
+    outputs.dir(output)
+    doLast {
+        def outDir = output.get().asFile
+        project.delete(outDir)
+        def specs = [
+            ['linux', 'x86_64', 'libspark_rapier.so'],
+            ['windows', 'x86_64', 'spark_rapier.dll']
+        ]
+        specs.each { spec ->
+            def (osName, arch, libName) = spec
+            def src = new File(prebuiltRoot, "${osName}/${arch}/${libName}")
+            if (src.isFile()) {
+                def target = new File(outDir, "natives/rapier/${osName}/${arch}/${libName}")
+                target.parentFile.mkdirs()
+                byte[] bytes = src.bytes
+                target.bytes = bytes
+                def hash = java.security.MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString()
+                new File(target.path + '.sha256').setText(hash + '\n', 'US-ASCII')
+            }
+        }
+    }
 }
 
 def articulationNativeRoot = providers.gradleProperty('articulationNativeRoot')
@@ -277,7 +309,8 @@ tasks.named('classes').configure {
 
 tasks.named('processResources', ProcessResources).configure {
     dependsOn tasks.named('extractLibbulletNatives'), tasks.named('generateGameTestStructure'),
-        tasks.named('stageConstraintRows'), tasks.named('stageArticulationNatives')
+        tasks.named('stageConstraintRows'), tasks.named('stageArticulationNatives'),
+        tasks.named('stageRapierNatives')
     def props = [minecraft_version: minecraft_version, minecraft_version_range: minecraft_version_range,
                  forge_version: forge_version, forge_version_range: forge_version_range,
                  loader_version_range: loader_version_range, mod_id: mod_id, mod_name: mod_name,
@@ -289,7 +322,8 @@ tasks.named('processResources', ProcessResources).configure {
 
 tasks.named('sourcesJar', Jar).configure {
     dependsOn tasks.named('extractLibbulletNatives'), tasks.named('generateGameTestStructure'),
-        tasks.named('stageConstraintRows'), tasks.named('stageArticulationNatives')
+        tasks.named('stageConstraintRows'), tasks.named('stageArticulationNatives'),
+        tasks.named('stageRapierNatives')
     exclude 'natives/**'
     exclude 'data/spark_core/structures/empty.nbt'
 }
@@ -309,6 +343,12 @@ tasks.named('jar', Jar).configure {
                 'Implementation-Version': project.jar.archiveVersion,
                 'MixinConfigs': "${mod_id}.mixins.json"
     }
+    doLast {
+        def refmap = zipTree(archiveFile.get().asFile).matching { include "${mod_id}.refmap.json" }
+        if (refmap.isEmpty()) {
+            throw new GradleException("Missing Mixin refmap in ${archiveFileName.get()}")
+        }
+    }
     finalizedBy 'reobfJar'
 }
 
@@ -319,7 +359,7 @@ tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
 
 test {
     useJUnitPlatform()
-    ['bullet.library':'bulletLibrary','bullet.sha256':'bulletSha256','rows.library':'runtimeRowsLibrary'].each { key,property ->
+    ['bullet.library':'bulletLibrary','bullet.sha256':'bulletSha256','rows.library':'runtimeRowsLibrary','rapier.library':'rapierLibrary'].each { key,property ->
         def value=providers.gradleProperty(property)
         if(value.isPresent()) {
             systemProperty "spark.physics.${key}",value.get()
