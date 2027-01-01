@@ -2,7 +2,7 @@
 name = "spark_rapier_jni"
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0"
+license = "MIT"
 
 [lib]
 name = "spark_rapier"

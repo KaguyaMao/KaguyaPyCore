@@ -12,7 +12,7 @@ authors = ["Sébastien Crozet <sebcrozet@dimforge.com>", "SparkCore Contributors
 homepage = "https://rapier.rs"
 repository = "https://github.com/dimforge/rapier"
 categories = ["science", "game-development", "mathematics", "simulation"]
-license = "Apache-2.0"
+license = "MIT"
 rust-version = "1.86"
 edition = "2024"
 
