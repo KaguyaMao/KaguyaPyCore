@@ -1,26 +1,42 @@
+# Gradle, Kotlin & IDE
 .gradle/
 .idea/
+.vscode/
+.kotlin/
 build/
+out/
+dist/
+*.iml
+*.ipr
+*.iws
+
+# 存档、运行目录与本地原生缓存
 run/
 run-data/
+saves/
 logs/
-out/
-*.iml
-
-# Kotlin incremental build state produced by the Gradle plugin.
-.kotlin/
+.spark_core/
+native/rapier/target/
+*.tmp
+*.log
 
 # Rebuildable local physics MCP index. Source of truth stays local only.
 .local/physics-mcp/
 
-# Local documentation and diagnostic records (never commit).
+# 测试代码与测试样例（仅保留本地磁盘，不纳入远程仓库）
+src/test/
+src/articulationPrecisionTest/
+src/nativeExtensionTest/
+src/main/java/cn/solarmoon/spark_core/gametest/
+src/main/kotlin/cn/solarmoon/spark_core/gametest/
+native/rapier/vendor/rapier/crates/*/tests/
+native/rapier/vendor/rapier/crates/*/examples/
+
+# 本地文档、诊断记录与代理配置
 /docs/
 /plan.md
+/PLAN.md
 /PROMPT.md
-/src/test/native/articulation/PLANAR_PROBE.md
-/src/test/native/articulation/ROOT_CAUSE_DIAGNOSTICS.md
-
-# Local Rust/Rapier build artifacts and runtime extracted natives.
-native/rapier/target/
-.spark_core/
-*.tmp
+/AGENTS.md
+.agents/
+.opencode/
